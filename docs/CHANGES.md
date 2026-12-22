@@ -14,8 +14,10 @@ rewrite (`git log 7051b3e5..HEAD`).
   configurable per user); playback and close push that book to every linked
   account that owns its ASIN. The scheduled full-library sweep defaults to
   off. Settings live at `/audible`; credentials are encrypted in
-  `{CONFIG_PATH}/audible.sqlite`. The Audiobookshelf schema and official web
-  UI are unchanged. See [AUDIBLE.md](AUDIBLE.md).
+  `{CONFIG_PATH}/audible.sqlite`. The Audiobookshelf schema is unchanged.
+  Served web-client HTML loads `/audible/ui-inject.js` (honoring
+  `ROUTER_BASE_PATH`) so the Account page can manage Audible sync. See
+  [AUDIBLE.md](AUDIBLE.md).
 
 ## HTTP edge
 

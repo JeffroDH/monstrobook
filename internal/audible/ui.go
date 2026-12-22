@@ -49,6 +49,7 @@ const settingsPage = `<!doctype html>
 </head>
 <body>
 <main>
+  <p class="muted"><a href="{{BASE}}/account">← Back to Account</a></p>
   <h1>Audible listening progress</h1>
   <p class="muted">Connect your Audible account, then keep Monstrobook and Audible positions in sync. Newest timestamp wins, with a 5 second deadband.</p>
   <p id="auth" class="error" hidden>Sign in to Monstrobook first, then reopen this page. The official web UI stores the session in <code>localStorage.token</code>.</p>

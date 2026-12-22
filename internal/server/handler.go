@@ -42,7 +42,7 @@ func (rt *Runtime) newHandler(routes *http.ServeMux, allowAllCORS bool) http.Han
 	public.Handle("GET /api/authors/{id}/image", routes)
 	ui := clientHandler(rt.cfg.ClientPath, rt.cfg.RouterBasePath)
 	if rt.cfg.ClientProxyURL != "" {
-		ui = clientProxyHandler(rt.cfg.ClientProxyURL, rt.cfg.ClientProxyBasePath)
+		ui = injectClientHTML(clientProxyHandler(rt.cfg.ClientProxyURL, rt.cfg.ClientProxyBasePath), rt.cfg.RouterBasePath)
 	}
 	public.Handle("/", matching(routes, ui))
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -108,11 +109,11 @@ func TestClientServedWithSPAFallbackAndNoListing(t *testing.T) {
 	}{
 		{"asset", "GET", "/js/app.js", 200, "console.log(1)"},
 		{"asset under base path", "GET", "/audiobookshelf/js/app.js", 200, "console.log(1)"},
-		{"root", "GET", "/", 200, "<!doctype html>"},
-		{"base path root", "GET", "/audiobookshelf/", 200, "<!doctype html>"},
-		{"client route", "GET", "/library/lib-1/bookshelf", 200, "<!doctype html>"},
-		{"client route with trailing slash", "GET", "/item/abc/", 200, "<!doctype html>"},
-		{"directory is not listed", "GET", "/js", 200, "<!doctype html>"},
+		{"root", "GET", "/", 200, "<!doctype html>" + audibleUIScriptTag("/audiobookshelf")},
+		{"base path root", "GET", "/audiobookshelf/", 200, "<!doctype html>" + audibleUIScriptTag("/audiobookshelf")},
+		{"client route", "GET", "/library/lib-1/bookshelf", 200, "<!doctype html>" + audibleUIScriptTag("/audiobookshelf")},
+		{"client route with trailing slash", "GET", "/item/abc/", 200, "<!doctype html>" + audibleUIScriptTag("/audiobookshelf")},
+		{"directory is not listed", "GET", "/js", 200, "<!doctype html>" + audibleUIScriptTag("/audiobookshelf")},
 		{"head", "HEAD", "/item/abc", 200, ""},
 		{"missing asset", "GET", "/_nuxt/missing.js", 404, ""},
 		{"post is not served", "POST", "/item/abc", 404, ""},
@@ -129,6 +130,54 @@ func TestClientServedWithSPAFallbackAndNoListing(t *testing.T) {
 				t.Fatal("directory listing")
 			}
 		})
+	}
+}
+
+func TestAudibleUIInjectRouteLeavesAPIAlone(t *testing.T) {
+	manager, token := newPipelineManager(t)
+
+	html := serve(manager, http.MethodGet, "/audiobookshelf/account", "")
+	tag := audibleUIScriptTag("/audiobookshelf")
+	if html.Code != 200 || !strings.Contains(html.Body.String(), tag) {
+		t.Fatalf("account html status=%d body=%q", html.Code, html.Body.String())
+	}
+	if html.Header().Get("Content-Length") != strconv.Itoa(html.Body.Len()) {
+		t.Fatalf("account Content-Length %q body %d", html.Header().Get("Content-Length"), html.Body.Len())
+	}
+
+	script := serve(manager, http.MethodGet, "/audiobookshelf/audible/ui-inject.js", "")
+	if script.Code != 200 || !strings.HasPrefix(script.Header().Get("Content-Type"), "application/javascript") {
+		t.Fatalf("script status=%d type=%q", script.Code, script.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(script.Body.String(), "MutationObserver") || !strings.Contains(script.Body.String(), "/api/me/audible") {
+		t.Fatalf("script body missing integration hooks")
+	}
+
+	rootScript := serve(manager, http.MethodGet, "/audible/ui-inject.js", "")
+	if rootScript.Code != 200 || !strings.HasPrefix(rootScript.Header().Get("Content-Type"), "application/javascript") {
+		t.Fatalf("root script status=%d type=%q", rootScript.Code, rootScript.Header().Get("Content-Type"))
+	}
+
+	page := serve(manager, http.MethodGet, "/audiobookshelf/audible", "")
+	if page.Code != 200 || !strings.Contains(page.Body.String(), `href="/audiobookshelf/account"`) || strings.Contains(page.Body.String(), "ui-inject.js") {
+		t.Fatalf("audible page status=%d body=%q", page.Code, page.Body.String())
+	}
+
+	ping := serve(manager, http.MethodGet, "/ping", "")
+	if ping.Code != 200 || strings.TrimSpace(ping.Body.String()) != `{"success":true}` || strings.Contains(ping.Body.String(), "ui-inject") {
+		t.Fatalf("ping status=%d body=%q", ping.Code, ping.Body.String())
+	}
+	prefixedPing := serve(manager, http.MethodGet, "/audiobookshelf/ping", "")
+	if prefixedPing.Code != 200 || strings.TrimSpace(prefixedPing.Body.String()) != `{"success":true}` {
+		t.Fatalf("prefixed ping status=%d body=%q", prefixedPing.Code, prefixedPing.Body.String())
+	}
+	libs := serve(manager, http.MethodGet, "/api/libraries", token)
+	if libs.Code != 200 || strings.Contains(libs.Body.String(), "ui-inject") || strings.Contains(libs.Header().Get("Content-Type"), "html") {
+		t.Fatalf("libraries status=%d type=%q body=%q", libs.Code, libs.Header().Get("Content-Type"), libs.Body.String())
+	}
+	asset := serve(manager, http.MethodGet, "/audiobookshelf/js/app.js", "")
+	if asset.Code != 200 || asset.Body.String() != "console.log(1)" {
+		t.Fatalf("asset status=%d body=%q", asset.Code, asset.Body.String())
 	}
 }
 

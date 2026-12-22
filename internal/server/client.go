@@ -93,9 +93,9 @@ func clientHandlerFS(files fs.FS, routerBase string) http.Handler {
 			name = "index.html"
 		}
 		switch {
-		case serveFile(w, r, files, name):
+		case serveFile(w, r, files, name, base):
 		case path.Ext(name) == "":
-			if !serveFile(w, r, files, "index.html") {
+			if !serveFile(w, r, files, "index.html", base) {
 				http.NotFound(w, r)
 			}
 		default:
@@ -115,15 +115,23 @@ func legacyVueFeedTarget(cleaned string) (string, bool) {
 }
 
 // serveFile serves name when it is a regular file and reports whether it did.
-func serveFile(w http.ResponseWriter, r *http.Request, files fs.FS, name string) bool {
+// HTML documents get the Audible account-page script; every other file is
+// passed through unchanged.
+func serveFile(w http.ResponseWriter, r *http.Request, files fs.FS, name, routerBase string) bool {
 	file, err := files.Open(name)
 	if err != nil {
 		return false
 	}
 	defer file.Close()
 	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if htmlFile(name) {
+		return serveHTMLFile(w, r, info, file, routerBase)
+	}
 	content, seekable := file.(io.ReadSeeker)
-	if err != nil || !info.Mode().IsRegular() || !seekable {
+	if !seekable {
 		return false
 	}
 	http.ServeContent(w, r, info.Name(), info.ModTime(), content)

@@ -8,7 +8,7 @@ A fast, lightweight, standalone **backend-only** Go server implementing the
 [Audiobookshelf](https://github.com/advplyr/audiobookshelf) **v3.0.0** server
 protocol and SQLite schema.
 
-Monstrobook does **not** touch or fork the frontend — the default image and
+Monstrobook does **not** fork the frontend — the default image and
 embedded binaries serve the lightweight static **v2.39.0** Vue web UI
 (compatible with the v3.0.0 backend, pulled from
 `ghcr.io/advplyr/audiobookshelf:2.39.0` in Docker), while `Dockerfile.v3` /
@@ -16,11 +16,13 @@ embedded binaries serve the lightweight static **v2.39.0** Vue web UI
 replacement with bidirectional SQLite rollback compatibility.
 
 Optional native Audible listening-progress sync is available at `/audible`
-(or `{ROUTER_BASE_PATH}/audible`). Each user can link one or more Audible
-accounts with Amazon's external-browser OAuth flow. Enabled accounts sync one
-book at open/play/close; the scheduled full-library sweep defaults to off.
-Credentials are encrypted in `{CONFIG_PATH}/audible.sqlite`, beside the
-Audiobookshelf database. See [docs/AUDIBLE.md](docs/AUDIBLE.md).
+(or `{ROUTER_BASE_PATH}/audible`). Served web-client HTML also loads
+`{ROUTER_BASE_PATH}/audible/ui-inject.js`, which adds an Audible Sync card on
+the Account page. Each user can link one or more Audible accounts with Amazon's
+external-browser OAuth flow. Enabled accounts sync one book at open/play/close;
+the scheduled full-library sweep defaults to off. Credentials are encrypted in
+`{CONFIG_PATH}/audible.sqlite`, beside the Audiobookshelf database. See
+[docs/AUDIBLE.md](docs/AUDIBLE.md).
 
 > **Independent rewrite.** Not affiliated with or endorsed by the upstream
 > Audiobookshelf project. Back up `/config` and `/metadata` before switching.

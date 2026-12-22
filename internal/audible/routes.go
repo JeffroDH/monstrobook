@@ -29,6 +29,7 @@ func api(next userHandler) httpx.Handler {
 // Routes registers the Audible API and the standalone settings page.
 func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.Handle("GET /audible", httpx.Handler(h.page))
+	mux.Handle("GET /audible/ui-inject.js", httpx.Handler(h.injectScript))
 	mux.Handle("GET /api/me/audible", api(h.status))
 	mux.Handle("POST /api/me/audible/connect", api(h.connect))
 	mux.Handle("POST /api/me/audible/complete", api(h.complete))

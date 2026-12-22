@@ -7,13 +7,25 @@ by the Go backend.
 
 ## Where to open it
 
-Sign in to Monstrobook first, then open:
+Sign in to Monstrobook first, then open Account in the web client, or go
+directly to:
 
 - `/audible` when `ROUTER_BASE_PATH` is empty
 - `/audiobookshelf/audible` with the default base path
 
-The page reads the same `localStorage.token` that the official web UI stores
-and calls the authenticated `/api/me/audible` routes.
+The Account page shows an Audible Sync card (connection status, **Open Audible
+Sync**, and **Sync Now** when an account is linked). The top bar also has an
+**Audible Sync** link. Both follow `ROUTER_BASE_PATH`. The settings page has a
+**Back to Account** link to `{ROUTER_BASE_PATH}/account`.
+
+Monstrobook inserts `<script src="{ROUTER_BASE_PATH}/audible/ui-inject.js" defer>`
+into HTML served for the bundled web client only. `/api` responses, JSON, and
+other assets are unchanged, and the `/audible` page itself is not rewritten.
+The script reads `localStorage.token` (or a `token` / `accessToken` cookie),
+calls `GET /api/me/audible`, and leaves the page alone when that fails.
+
+The settings page reads the same `localStorage.token` that the official web UI
+stores and calls the authenticated `/api/me/audible` routes.
 
 ## Connect
 
@@ -107,3 +119,4 @@ All `/api/me/audible` routes require the signed-in user.
 | `DELETE` | `/api/me/audible/accounts/{accountId}` | Disconnect one account |
 | `DELETE` | `/api/me/audible` | Disconnect every account |
 | `GET` | `/audible` | Settings page |
+| `GET` | `/audible/ui-inject.js` | Account-page script for the bundled web client |

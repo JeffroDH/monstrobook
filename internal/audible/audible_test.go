@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -310,6 +311,44 @@ func TestCredentialEncryptionRoundTrip(t *testing.T) {
 	}
 }
 
+func TestUIInjectScriptAndBackLink(t *testing.T) {
+	mux := http.NewServeMux()
+	(&Handler{}).Routes(mux)
+
+	script := httptest.NewRecorder()
+	mux.ServeHTTP(script, httptest.NewRequest(http.MethodGet, "/audible/ui-inject.js", nil))
+	if script.Code != http.StatusOK {
+		t.Fatalf("script status %d", script.Code)
+	}
+	if ct := script.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/javascript") {
+		t.Fatalf("content type %q", ct)
+	}
+	if script.Header().Get("Content-Length") != strconv.Itoa(script.Body.Len()) {
+		t.Fatalf("Content-Length %q body %d", script.Header().Get("Content-Length"), script.Body.Len())
+	}
+	body := script.Body.String()
+	for _, needle := range []string{"pushState", "replaceState", "popstate", "MutationObserver", "/api/me/audible", "Sync Now", "/account"} {
+		if !strings.Contains(body, needle) {
+			t.Fatalf("script missing %q", needle)
+		}
+	}
+
+	for _, base := range []string{"", "/audiobookshelf"} {
+		h := &Handler{basePath: base}
+		page := httptest.NewRecorder()
+		if err := h.page(page, httptest.NewRequest(http.MethodGet, "/audible", nil)); err != nil {
+			t.Fatal(err)
+		}
+		want := strings.TrimRight(base, "/") + "/account"
+		if !strings.Contains(page.Body.String(), `href="`+want+`"`) || !strings.Contains(page.Body.String(), "← Back to Account") {
+			t.Fatalf("base %q page missing back link: %s", base, page.Body.String())
+		}
+		if strings.Contains(page.Body.String(), "ui-inject.js") {
+			t.Fatalf("settings page should not load the web-client injector")
+		}
+	}
+}
+
 func TestConnectCompleteDisconnectAndStatusHidesSecrets(t *testing.T) {
 	r := newRig(t)
 	r.connect()
@@ -333,8 +372,8 @@ func TestConnectCompleteDisconnectAndStatusHidesSecrets(t *testing.T) {
 	}
 	page := httptest.NewRecorder()
 	r.mux.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/audible", nil))
-	if page.Code != 200 || !strings.Contains(page.Body.String(), "Audible listening progress") {
-		t.Fatalf("settings page %d", page.Code)
+	if page.Code != 200 || !strings.Contains(page.Body.String(), "Audible listening progress") || !strings.Contains(page.Body.String(), `href="/account"`) || !strings.Contains(page.Body.String(), "← Back to Account") {
+		t.Fatalf("settings page %d %s", page.Code, page.Body.String())
 	}
 	off := r.do(http.MethodDelete, "/api/me/audible", "")
 	if off.Code != 200 {

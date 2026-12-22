@@ -1,10 +1,13 @@
-/* Audible Sync entry point for the bundled Audiobookshelf web client.
+/* Audible Sync card and modal for the bundled Audiobookshelf web client.
    The server injects this script into web-client HTML only. */
 (function () {
   if (window.__mbAudibleUI) return;
   window.__mbAudibleUI = true;
 
   var MARKER = "/audible/ui-inject.js";
+  var PRESETS = ["0", "15", "30", "60", "360", "720", "1440"];
+  var statusCache = null;
+  var modalOpen = false;
 
   function routerBase() {
     var scripts = document.getElementsByTagName("script");
@@ -64,9 +67,7 @@
     function call(tok) {
       var headers = { Accept: "application/json" };
       if (tok) headers.Authorization = "Bearer " + tok;
-      if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
-      var extra = opts.headers || {};
-      for (var key in extra) headers[key] = extra[key];
+      if (opts.body) headers["Content-Type"] = "application/json";
       return fetch(join(path), {
         method: opts.method || "GET",
         headers: headers,
@@ -101,19 +102,39 @@
     });
   }
 
-  function summary(status) {
-    if (!status || !status.connected) return "Not connected.";
-    var market = String(status.marketplace || "").toUpperCase();
-    var sync = status.enabled ? "on" : "off";
-    var sweep = status.intervalMinutes ? ("every " + status.intervalMinutes + " min") : "off";
-    var last = status.lastSyncAt ? new Date(status.lastSyncAt).toLocaleString() : "never";
-    var text = "Connected to Audible " + market + " · sync " + sync + " · library sweep " + sweep + " · last sync " + last;
-    if (status.lastResult) {
-      var result = status.lastResult;
-      text += " · pulled " + (result.pulled || 0) + ", pushed " + (result.pushed || 0);
-      if (result.error) text += " · " + result.error;
+  function el(tag, attrs, text) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      for (var key in attrs) {
+        if (key === "className") node.className = attrs[key];
+        else if (key === "text") node.textContent = attrs[key];
+        else node.setAttribute(key, attrs[key]);
+      }
     }
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function when(ms) {
+    return ms ? new Date(ms).toLocaleString() : "never";
+  }
+
+  function resultText(result) {
+    if (!result) return "no sync yet";
+    var text = "pulled " + (result.pulled || 0) + ", pushed " + (result.pushed || 0) +
+      ", skipped " + (result.skipped || 0) + ", unmatched " + (result.unmatched || 0) +
+      ", failed " + (result.failed || 0);
+    if (result.error) text += " · " + result.error;
     return text;
+  }
+
+  function cardSummary(status) {
+    if (!status) return "Audible status unavailable.";
+    var accounts = status.accounts || [];
+    if (!accounts.length) return "No Audible accounts linked.";
+    var noun = accounts.length === 1 ? "account" : "accounts";
+    var sync = status.enabled ? "on" : "off";
+    return accounts.length + " linked " + noun + " · sync " + sync + " · last sync " + when(status.lastSyncAt);
   }
 
   function ensureStyle() {
@@ -125,122 +146,113 @@
       "#mb-audible-card h2{font-size:1.125rem;font-weight:600;margin:0 0 .35rem;}",
       "#mb-audible-card p{margin:0 0 .75rem;line-height:1.45;font-size:.875rem;}",
       "#mb-audible-card .mb-muted{color:#a8a29e;}",
-      "#mb-audible-card .mb-actions{display:flex;flex-wrap:wrap;gap:.5rem;}",
-      "#mb-audible-card a.mb-btn,#mb-audible-card button.mb-btn{font:inherit;text-decoration:none;padding:.5rem .9rem;border-radius:.375rem;border:1px solid #555;cursor:pointer;background:#232323;color:#f5f5f4;}",
-      "#mb-audible-card a.mb-btn{background:#4CAF50;border-color:#4CAF50;color:#fff;font-weight:600;}",
-      "#mb-audible-card button.mb-btn:disabled{opacity:.55;cursor:default;}",
-      "#mb-audible-card .mb-error{color:#fca5a5;}",
-      "#mb-audible-card .mb-ok{color:#86efac;}",
-      "a#mb-audible-nav{display:inline-flex;align-items:center;height:2rem;margin:0 .25rem;padding:0 .4rem;color:inherit;text-decoration:none;font-size:.75rem;white-space:nowrap;border-radius:.25rem;}",
-      "a#mb-audible-nav:hover{color:#e5e7eb;}"
+      "#mb-audible-card .mb-actions,#mb-audible-modal .mb-actions{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;}",
+      ".mb-btn{font:inherit;padding:.45rem .8rem;border-radius:.25rem;border:1px solid #4b5563;cursor:pointer;background:#2e2e2e;color:#f5f5f4;}",
+      ".mb-btn-primary{background:#4CAF50;border-color:#4CAF50;color:#fff;font-weight:600;}",
+      ".mb-btn:disabled{opacity:.55;cursor:default;}",
+      "#mb-audible-card .mb-error,#mb-audible-modal .mb-error{color:#fca5a5;}",
+      "#mb-audible-card .mb-ok,#mb-audible-modal .mb-ok{color:#86efac;}",
+      "#mb-audible-modal{position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;padding:1rem;background:rgba(0,0,0,.75);}",
+      "#mb-audible-modal .mb-dialog{width:min(42rem,100%);max-height:min(90vh,52rem);display:flex;flex-direction:column;background:#232323;color:#f5f5f4;border:1px solid #111;border-radius:.4rem;box-shadow:0 16px 40px rgba(0,0,0,.45);}",
+      "#mb-audible-modal .mb-header{display:flex;align-items:center;gap:.75rem;padding:.7rem .9rem;background:#2e2e2e;border-bottom:1px solid #111;}",
+      "#mb-audible-modal .mb-header h2{margin:0;font-size:1.05rem;font-weight:600;flex:1;}",
+      "#mb-audible-modal .mb-close{border:0;background:transparent;color:#e5e7eb;font-size:1.4rem;line-height:1;cursor:pointer;padding:.1rem .35rem;}",
+      "#mb-audible-modal .mb-close:hover{color:#fff;}",
+      "#mb-audible-modal .mb-body{padding:1rem;overflow:auto;}",
+      "#mb-audible-modal h3{margin:1rem 0 .5rem;font-size:.95rem;}",
+      "#mb-audible-modal p,#mb-audible-modal label{font-size:.875rem;line-height:1.4;}",
+      "#mb-audible-modal label{display:block;margin:.7rem 0 .3rem;font-weight:600;}",
+      "#mb-audible-modal input,#mb-audible-modal select,#mb-audible-modal textarea{width:100%;box-sizing:border-box;background:#2e2e2e;color:#f5f5f4;border:1px solid #4b5563;border-radius:2px;padding:.45rem .6rem;font:inherit;}",
+      "#mb-audible-modal textarea{min-height:5rem;resize:vertical;}",
+      "#mb-audible-modal .mb-muted{color:#a8a29e;}",
+      "#mb-audible-modal .mb-account{border:1px solid #3f3f46;border-radius:.35rem;padding:.75rem;margin:.6rem 0;background:#2a2a2a;}",
+      "#mb-audible-modal .mb-account-head{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;justify-content:space-between;}",
+      "#mb-audible-modal .mb-row{display:flex;align-items:center;gap:.6rem;margin:.45rem 0;}",
+      "#mb-audible-modal .mb-switch{width:40px;height:20px;border-radius:999px;border:1px solid #111;background:#232323;padding:0;cursor:pointer;position:relative;}",
+      "#mb-audible-modal .mb-switch[aria-checked='true']{background:#4CAF50;}",
+      "#mb-audible-modal .mb-switch span{display:block;width:16px;height:16px;border-radius:50%;background:#fff;margin:1px;transition:transform .1s;}",
+      "#mb-audible-modal .mb-switch[aria-checked='true'] span{transform:translateX(20px);}",
+      "#mb-audible-modal .mb-section{margin-top:1rem;padding-top:.75rem;border-top:1px solid rgba(255,255,255,.08);}"
     ].join("");
     (document.head || document.documentElement).appendChild(style);
   }
 
-  function setMsg(text, isError) {
-    var el = document.getElementById("mb-audible-msg");
-    if (!el) return;
-    el.textContent = text || "";
-    el.className = isError ? "mb-error" : "mb-ok";
+  function setCardMsg(text, isError) {
+    var node = document.getElementById("mb-audible-card-msg");
+    if (!node) return;
+    node.textContent = text || "";
+    node.className = isError ? "mb-error" : "mb-ok";
   }
 
-  function applyStatus(status) {
-    var el = document.getElementById("mb-audible-status");
-    var sync = document.getElementById("mb-audible-sync");
-    if (el) el.textContent = summary(status);
-    if (sync) sync.hidden = !(status && status.connected);
+  function setModalMsg(text, isError) {
+    var node = document.getElementById("mb-audible-modal-msg");
+    if (!node) return;
+    node.textContent = text || "";
+    node.className = isError ? "mb-error" : "mb-ok";
   }
 
-  function loadStatus() {
-    var el = document.getElementById("mb-audible-status");
+  function applyCard(status) {
+    statusCache = status;
+    var summary = document.getElementById("mb-audible-status");
+    var manage = document.getElementById("mb-audible-manage");
     var sync = document.getElementById("mb-audible-sync");
-    if (!el) return;
+    if (summary) summary.textContent = cardSummary(status);
+    var connected = !!(status && status.connected);
+    if (manage) manage.textContent = connected ? "Manage Audible Sync" : "Connect Audible";
+    if (sync) sync.hidden = !connected;
+  }
+
+  function loadCardStatus() {
+    var summary = document.getElementById("mb-audible-status");
+    if (!summary) return;
     if (!readToken()) {
-      el.textContent = "Sign in to manage Audible sync.";
+      summary.textContent = "Sign in to manage Audible sync.";
+      var manage = document.getElementById("mb-audible-manage");
+      var sync = document.getElementById("mb-audible-sync");
+      if (manage) manage.textContent = "Connect Audible";
       if (sync) sync.hidden = true;
       return;
     }
-    el.textContent = "Loading…";
-    api("/api/me/audible").then(function (status) {
-      applyStatus(status);
-    }).catch(function () {
-      el.textContent = "Audible status unavailable.";
+    summary.textContent = "Loading…";
+    api("/api/me/audible").then(applyCard).catch(function () {
+      summary.textContent = "Audible status unavailable.";
+      var sync = document.getElementById("mb-audible-sync");
       if (sync) sync.hidden = true;
     });
   }
 
   function buildCard() {
     ensureStyle();
-    var card = document.createElement("section");
-    card.id = "mb-audible-card";
-    card.setAttribute("data-mb-audible", "card");
-
-    var title = document.createElement("h2");
-    title.textContent = "Audible Sync";
-    var blurb = document.createElement("p");
-    blurb.className = "mb-muted";
-    blurb.textContent = "Keep Monstrobook and Audible listening positions in sync.";
-    var status = document.createElement("p");
-    status.id = "mb-audible-status";
-    status.textContent = "Loading…";
-
-    var actions = document.createElement("div");
-    actions.className = "mb-actions";
-    var open = document.createElement("a");
-    open.id = "mb-audible-open";
-    open.className = "mb-btn";
-    open.href = join("/audible");
-    open.textContent = "Open Audible Sync";
-    open.addEventListener("click", function (ev) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      window.location.assign(open.href);
-    });
-    var sync = document.createElement("button");
-    sync.id = "mb-audible-sync";
-    sync.className = "mb-btn";
-    sync.type = "button";
+    var card = el("section", { id: "mb-audible-card" });
+    card.appendChild(el("h2", null, "Audible Sync"));
+    card.appendChild(el("p", { className: "mb-muted" }, "Link Audible accounts and keep listening positions in sync."));
+    card.appendChild(el("p", { id: "mb-audible-status" }, "Loading…"));
+    var actions = el("div", { className: "mb-actions" });
+    var manage = el("button", { id: "mb-audible-manage", className: "mb-btn mb-btn-primary", type: "button" }, "Connect Audible");
+    manage.addEventListener("click", function () { openModal(); });
+    var sync = el("button", { id: "mb-audible-sync", className: "mb-btn", type: "button" }, "Sync Now");
     sync.hidden = true;
-    sync.textContent = "Sync Now";
     sync.addEventListener("click", function () {
       sync.disabled = true;
-      setMsg("", false);
-      api("/api/me/audible/sync", { method: "POST" }).then(function () {
-        return api("/api/me/audible");
-      }).then(function (status) {
-        applyStatus(status);
-        setMsg("Sync finished.", false);
+      setCardMsg("", false);
+      api("/api/me/audible/sync", { method: "POST", body: "{}" }).then(function (result) {
+        return api("/api/me/audible").then(function (status) {
+          applyCard(status);
+          setCardMsg("Sync finished: pulled " + (result.pulled || 0) + ", pushed " + (result.pushed || 0) + ".", false);
+        });
       }).catch(function (err) {
-        setMsg(err && err.message ? err.message : "Sync failed.", true);
-      }).then(function () {
-        sync.disabled = false;
-      });
+        setCardMsg(err && err.message ? err.message : "Sync failed.", true);
+      }).then(function () { sync.disabled = false; });
     });
-    actions.appendChild(open);
+    actions.appendChild(manage);
     actions.appendChild(sync);
-
-    var msg = document.createElement("p");
-    msg.id = "mb-audible-msg";
-
-    card.appendChild(title);
-    card.appendChild(blurb);
-    card.appendChild(status);
     card.appendChild(actions);
-    card.appendChild(msg);
+    card.appendChild(el("p", { id: "mb-audible-card-msg" }));
     return card;
   }
 
   function accountHost() {
     return document.querySelector("#page-wrapper .max-w-2xl") || document.querySelector("main .max-w-2xl") || document.querySelector(".max-w-2xl");
-  }
-
-  function upstreamCard(host) {
-    var heads = host.querySelectorAll("h2");
-    for (var i = 0; i < heads.length; i++) {
-      if (heads[i].closest && heads[i].closest("#mb-audible-card")) continue;
-      if ((heads[i].textContent || "").replace(/\s+/g, " ").trim() === "Audible Sync") return true;
-    }
-    return false;
   }
 
   function insertCard(host, card) {
@@ -255,70 +267,338 @@
     host.appendChild(card);
   }
 
+  function switchControl(checked, label, onToggle) {
+    var row = el("div", { className: "mb-row" });
+    var btn = el("button", { className: "mb-switch", type: "button", role: "switch" });
+    btn.setAttribute("aria-checked", checked ? "true" : "false");
+    btn.setAttribute("aria-label", label);
+    btn.appendChild(el("span"));
+    btn.addEventListener("click", function () {
+      var next = btn.getAttribute("aria-checked") !== "true";
+      onToggle(next, btn);
+    });
+    row.appendChild(btn);
+    row.appendChild(el("span", null, label));
+    return row;
+  }
+
+  function closeModal() {
+    modalOpen = false;
+    var modal = document.getElementById("mb-audible-modal");
+    if (modal) modal.remove();
+    document.removeEventListener("keydown", onModalKey);
+  }
+
+  function onModalKey(ev) {
+    if (ev.key === "Escape") closeModal();
+  }
+
+  function openModal() {
+    ensureStyle();
+    closeModal();
+    modalOpen = true;
+    var modal = el("div", { id: "mb-audible-modal", role: "dialog", "aria-modal": "true", "aria-labelledby": "mb-audible-modal-title" });
+    modal.addEventListener("click", function (ev) {
+      if (ev.target === modal) closeModal();
+    });
+    var dialog = el("div", { className: "mb-dialog" });
+    var header = el("div", { className: "mb-header" });
+    header.appendChild(el("h2", { id: "mb-audible-modal-title" }, "Audible Sync"));
+    var close = el("button", { className: "mb-close", type: "button", "aria-label": "Close" }, "×");
+    close.addEventListener("click", closeModal);
+    header.appendChild(close);
+    var body = el("div", { className: "mb-body", id: "mb-audible-modal-body" });
+    body.appendChild(el("p", { className: "mb-muted" }, "Loading…"));
+    dialog.appendChild(header);
+    dialog.appendChild(body);
+    modal.appendChild(dialog);
+    document.body.appendChild(modal);
+    document.addEventListener("keydown", onModalKey);
+    close.focus();
+    refreshModal();
+  }
+
+  function refreshModal() {
+    var body = document.getElementById("mb-audible-modal-body");
+    if (!body || !modalOpen) return;
+    if (!readToken()) {
+      body.textContent = "";
+      body.appendChild(el("p", { className: "mb-error" }, "Sign in to Monstrobook to manage Audible sync."));
+      return;
+    }
+    api("/api/me/audible").then(function (status) {
+      statusCache = status;
+      applyCard(status);
+      renderModal(status);
+    }).catch(function (err) {
+      body.textContent = "";
+      body.appendChild(el("p", { className: "mb-error" }, err && err.message ? err.message : "Audible status unavailable."));
+    });
+  }
+
+  function renderModal(status) {
+    var body = document.getElementById("mb-audible-modal-body");
+    if (!body) return;
+    body.textContent = "";
+    var accounts = status.accounts || [];
+
+    body.appendChild(el("p", { className: "mb-muted" }, cardSummary(status)));
+    body.appendChild(el("h3", null, "Linked accounts"));
+    if (!accounts.length) {
+      body.appendChild(el("p", { className: "mb-muted" }, "No Audible accounts linked yet."));
+    }
+    accounts.forEach(function (acc) {
+      body.appendChild(accountBlock(acc));
+    });
+
+    var add = el("div", { className: "mb-section" });
+    add.appendChild(el("h3", null, "Add another Audible account"));
+    add.appendChild(el("label", { for: "mb-audible-label" }, "Label (optional)"));
+    var label = el("input", { id: "mb-audible-label", type: "text", maxlength: "64", placeholder: "US Personal" });
+    add.appendChild(label);
+    add.appendChild(el("label", { for: "mb-audible-market" }, "Marketplace"));
+    var market = el("select", { id: "mb-audible-market" });
+    (status.marketplaces || []).forEach(function (item) {
+      var opt = el("option", { value: item.code }, item.code.toUpperCase() + " · amazon." + item.domain);
+      market.appendChild(opt);
+    });
+    add.appendChild(market);
+    var start = el("button", { className: "mb-btn mb-btn-primary", type: "button" }, "Open Amazon login");
+    start.style.marginTop = ".7rem";
+    start.addEventListener("click", function () {
+      start.disabled = true;
+      api("/api/me/audible/connect", {
+        method: "POST",
+        body: JSON.stringify({ marketplace: market.value, label: label.value })
+      }).then(function (started) {
+        window.open(started.loginUrl, "_blank", "noopener");
+        setModalMsg("Amazon login opened. Paste the final redirect URL after signing in.", false);
+      }).catch(function (err) {
+        setModalMsg(err.message || "Could not start Audible login.", true);
+      }).then(function () { start.disabled = false; });
+    });
+    add.appendChild(start);
+    add.appendChild(el("p", { className: "mb-muted" }, "After Amazon sign-in, the browser lands on a page-not-found URL. Copy that full URL and paste it below."));
+    add.appendChild(el("label", { for: "mb-audible-redirect" }, "Redirect URL"));
+    var redirect = el("textarea", { id: "mb-audible-redirect", placeholder: "https://www.amazon.com/ap/maplanding?...openid.oa2.authorization_code=..." });
+    add.appendChild(redirect);
+    var finish = el("button", { className: "mb-btn", type: "button" }, "Complete");
+    finish.style.marginTop = ".7rem";
+    finish.addEventListener("click", function () {
+      finish.disabled = true;
+      api("/api/me/audible/complete", {
+        method: "POST",
+        body: JSON.stringify({ redirectUrl: redirect.value, label: label.value })
+      }).then(function (next) {
+        statusCache = next;
+        applyCard(next);
+        renderModal(next);
+        setModalMsg("Audible account connected.", false);
+      }).catch(function (err) {
+        setModalMsg(err.message || "Could not finish connecting.", true);
+        finish.disabled = false;
+      });
+    });
+    add.appendChild(finish);
+    body.appendChild(add);
+
+    if (accounts.length) {
+      var settings = el("div", { className: "mb-section" });
+      settings.appendChild(el("h3", null, "Sync settings"));
+      settings.appendChild(switchControl(!!status.enabled, "Audible sync enabled", function (next, btn) {
+        btn.setAttribute("aria-checked", next ? "true" : "false");
+      }));
+      settings.appendChild(el("label", { for: "mb-audible-timeout" }, "Open/play pull timeout (seconds)"));
+      var timeout = el("input", { id: "mb-audible-timeout", type: "number", min: "1", max: "30" });
+      timeout.value = String(status.pullTimeoutSeconds || 3);
+      settings.appendChild(timeout);
+      settings.appendChild(el("label", { for: "mb-audible-interval" }, "Scheduled full-library sweep"));
+      var interval = el("select", { id: "mb-audible-interval" });
+      [
+        ["0", "Off (default)"],
+        ["1440", "Daily (24 hours)"],
+        ["720", "Every 12 hours"],
+        ["360", "Every 6 hours"],
+        ["60", "Every hour"],
+        ["30", "Every 30 minutes"],
+        ["15", "Every 15 minutes"],
+        ["custom", "Custom interval"]
+      ].forEach(function (pair) {
+        interval.appendChild(el("option", { value: pair[0] }, pair[1]));
+      });
+      var customWrap = el("div", { id: "mb-audible-custom-wrap" });
+      customWrap.appendChild(el("label", { for: "mb-audible-custom" }, "Custom interval (minutes)"));
+      var custom = el("input", { id: "mb-audible-custom", type: "number", min: "5", max: "10080" });
+      custom.value = "60";
+      customWrap.appendChild(custom);
+      if (PRESETS.indexOf(String(status.intervalMinutes)) >= 0) {
+        interval.value = String(status.intervalMinutes);
+        customWrap.hidden = true;
+      } else {
+        interval.value = "custom";
+        custom.value = String(status.intervalMinutes || 60);
+        customWrap.hidden = false;
+      }
+      interval.addEventListener("change", function () {
+        customWrap.hidden = interval.value !== "custom";
+      });
+      settings.appendChild(interval);
+      settings.appendChild(customWrap);
+      var save = el("button", { className: "mb-btn mb-btn-primary", type: "button" }, "Save settings");
+      var syncAll = el("button", { className: "mb-btn", type: "button" }, "Sync All Now");
+      var actions = el("div", { className: "mb-actions" });
+      actions.style.marginTop = ".8rem";
+      save.addEventListener("click", function () {
+        var enabledBtn = settings.querySelector(".mb-switch");
+        var minutes = interval.value === "custom" ? Number(custom.value) : Number(interval.value);
+        save.disabled = true;
+        api("/api/me/audible", {
+          method: "PATCH",
+          body: JSON.stringify({
+            enabled: enabledBtn.getAttribute("aria-checked") === "true",
+            intervalMinutes: minutes,
+            pullTimeoutSeconds: Number(timeout.value)
+          })
+        }).then(function (next) {
+          statusCache = next;
+          applyCard(next);
+          renderModal(next);
+          setModalMsg("Settings saved.", false);
+        }).catch(function (err) {
+          setModalMsg(err.message || "Could not save settings.", true);
+          save.disabled = false;
+        });
+      });
+      syncAll.addEventListener("click", function () {
+        syncAll.disabled = true;
+        api("/api/me/audible/sync", { method: "POST", body: "{}" }).then(function (result) {
+          return api("/api/me/audible").then(function (next) {
+            statusCache = next;
+            applyCard(next);
+            renderModal(next);
+            setModalMsg("Sync finished: pulled " + (result.pulled || 0) + ", pushed " + (result.pushed || 0) + ".", false);
+          });
+        }).catch(function (err) {
+          setModalMsg(err.message || "Sync failed.", true);
+          syncAll.disabled = false;
+        });
+      });
+      actions.appendChild(save);
+      actions.appendChild(syncAll);
+      settings.appendChild(actions);
+      body.appendChild(settings);
+    }
+
+    body.appendChild(el("p", { id: "mb-audible-modal-msg" }));
+  }
+
+  function accountBlock(acc) {
+    var block = el("div", { className: "mb-account" });
+    var head = el("div", { className: "mb-account-head" });
+    var title = el("strong", null, acc.label || "Audible account");
+    head.appendChild(title);
+    head.appendChild(el("span", { className: "mb-muted" }, String(acc.marketplace || "").toUpperCase()));
+    block.appendChild(head);
+    block.appendChild(el("p", { className: "mb-muted" }, "Last sync " + when(acc.lastSyncAt) + " · " + resultText(acc.lastResult)));
+    block.appendChild(switchControl(!!acc.enabled, "Account enabled", function (next) {
+      api("/api/me/audible/accounts/" + encodeURIComponent(acc.id), {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: next })
+      }).then(function (status) {
+        statusCache = status;
+        applyCard(status);
+        renderModal(status);
+        setModalMsg("Account updated.", false);
+      }).catch(function (err) {
+        setModalMsg(err.message || "Could not update account.", true);
+      });
+    }));
+
+    var renameRow = el("div", { className: "mb-actions" });
+    var rename = el("button", { className: "mb-btn", type: "button" }, "Rename");
+    var sync = el("button", { className: "mb-btn", type: "button" }, "Sync");
+    var disconnect = el("button", { className: "mb-btn", type: "button" }, "Disconnect");
+    rename.addEventListener("click", function () {
+      var input = block.querySelector("input[data-rename]");
+      if (input) return;
+      input = el("input", { type: "text", maxlength: "64" });
+      input.setAttribute("data-rename", "1");
+      input.value = acc.label || "";
+      var save = el("button", { className: "mb-btn mb-btn-primary", type: "button" }, "Save name");
+      save.addEventListener("click", function () {
+        save.disabled = true;
+        api("/api/me/audible/accounts/" + encodeURIComponent(acc.id), {
+          method: "PATCH",
+          body: JSON.stringify({ label: input.value })
+        }).then(function (status) {
+          statusCache = status;
+          applyCard(status);
+          renderModal(status);
+          setModalMsg("Account renamed.", false);
+        }).catch(function (err) {
+          setModalMsg(err.message || "Could not rename account.", true);
+          save.disabled = false;
+        });
+      });
+      block.appendChild(input);
+      block.appendChild(save);
+      input.focus();
+    });
+    sync.addEventListener("click", function () {
+      sync.disabled = true;
+      api("/api/me/audible/sync", { method: "POST", body: JSON.stringify({ accountId: acc.id }) }).then(function (result) {
+        return api("/api/me/audible").then(function (status) {
+          statusCache = status;
+          applyCard(status);
+          renderModal(status);
+          setModalMsg("Account sync finished: pulled " + (result.pulled || 0) + ", pushed " + (result.pushed || 0) + ".", false);
+        });
+      }).catch(function (err) {
+        setModalMsg(err.message || "Account sync failed.", true);
+        sync.disabled = false;
+      });
+    });
+    disconnect.addEventListener("click", function () {
+      if (!window.confirm("Disconnect " + (acc.label || "this Audible account") + "?")) return;
+      disconnect.disabled = true;
+      api("/api/me/audible/accounts/" + encodeURIComponent(acc.id), { method: "DELETE" }).then(function (status) {
+        statusCache = status;
+        applyCard(status);
+        renderModal(status);
+        setModalMsg("Account disconnected.", false);
+      }).catch(function (err) {
+        setModalMsg(err.message || "Could not disconnect account.", true);
+        disconnect.disabled = false;
+      });
+    });
+    renameRow.appendChild(rename);
+    renameRow.appendChild(sync);
+    renameRow.appendChild(disconnect);
+    block.appendChild(renameRow);
+    return block;
+  }
+
   function ensureCard() {
     if (!onAccount()) {
       var old = document.getElementById("mb-audible-card");
       if (old) old.remove();
+      if (modalOpen) closeModal();
       return;
     }
     var host = accountHost();
-    if (!host || upstreamCard(host)) return;
+    if (!host) return;
     var card = document.getElementById("mb-audible-card");
     if (!card) card = buildCard();
     if (card.parentNode !== host) insertCard(host, card);
     if (card.getAttribute("data-loaded") !== location.pathname) {
       card.setAttribute("data-loaded", location.pathname);
-      loadStatus();
+      loadCardStatus();
     }
-  }
-
-  function accountAnchor() {
-    var want = normalize(join("/account"));
-    var nodes = document.querySelectorAll("a[href]");
-    var fallback = null;
-    for (var i = 0; i < nodes.length; i++) {
-      var a = nodes[i];
-      if (a.id === "mb-audible-nav" || a.id === "mb-audible-open") continue;
-      if (a.closest && a.closest("#mb-audible-card")) continue;
-      var href = a.getAttribute("href") || "";
-      var path = href;
-      try {
-        if (href.indexOf("http://") === 0 || href.indexOf("https://") === 0) path = new URL(href).pathname;
-      } catch (e) {}
-      if (normalize(path) !== want) continue;
-      var bar = a.closest && a.closest("#appbar, header, nav, [role='toolbar']");
-      if (bar) return a;
-      if (!fallback) fallback = a;
-    }
-    return fallback;
-  }
-
-  function ensureNav() {
-    if (document.getElementById("mb-audible-nav")) return;
-    var account = accountAnchor();
-    if (!account || !account.parentNode) return;
-    if (account.closest && account.closest("main, #page-wrapper, #mb-audible-card")) return;
-    ensureStyle();
-    var link = document.createElement("a");
-    link.id = "mb-audible-nav";
-    link.href = join("/audible");
-    link.title = "Audible Sync";
-    link.setAttribute("aria-label", "Audible Sync");
-    link.textContent = "Audible Sync";
-    link.addEventListener("click", function (ev) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      window.location.assign(link.href);
-    });
-    account.parentNode.insertBefore(link, account);
   }
 
   var scheduled = false;
   function render() {
-    try {
-      ensureNav();
-      ensureCard();
-    } catch (e) {}
+    try { ensureCard(); } catch (e) {}
   }
   function schedule() {
     if (scheduled) return;

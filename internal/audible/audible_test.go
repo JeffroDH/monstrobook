@@ -327,9 +327,14 @@ func TestUIInjectScriptAndBackLink(t *testing.T) {
 		t.Fatalf("Content-Length %q body %d", script.Header().Get("Content-Length"), script.Body.Len())
 	}
 	body := script.Body.String()
-	for _, needle := range []string{"pushState", "replaceState", "popstate", "MutationObserver", "/api/me/audible", "Sync Now", "/account"} {
+	for _, needle := range []string{"pushState", "replaceState", "popstate", "MutationObserver", "/api/me/audible", "Sync Now", "Manage Audible Sync", "Connect Audible", "mb-audible-modal", "/api/me/audible/accounts/", "/account"} {
 		if !strings.Contains(body, needle) {
 			t.Fatalf("script missing %q", needle)
+		}
+	}
+	for _, needle := range []string{"mb-audible-nav", "ensureNav", "accountAnchor"} {
+		if strings.Contains(body, needle) {
+			t.Fatalf("script still injects a top-bar control %q", needle)
 		}
 	}
 

@@ -1,8 +1,8 @@
 # Audible listening progress sync
 
 Monstrobook can link each user to one or more Audible accounts and keep
-listening progress in sync in both directions. The official Audiobookshelf
-web UI is unchanged. Audible controls live on a small standalone page served
+listening progress in sync in both directions. Audible controls live on the
+Account page of the bundled web client, and on a small standalone page served
 by the Go backend.
 
 ## Where to open it
@@ -13,10 +13,14 @@ directly to:
 - `/audible` when `ROUTER_BASE_PATH` is empty
 - `/audiobookshelf/audible` with the default base path
 
-The Account page shows an Audible Sync card (connection status, **Open Audible
-Sync**, and **Sync Now** when an account is linked). The top bar also has an
-**Audible Sync** link. Both follow `ROUTER_BASE_PATH`. The settings page has a
-**Back to Account** link to `{ROUTER_BASE_PATH}/account`.
+The Account page shows an Audible Sync card with the linked-account count and
+sync status, **Connect Audible** or **Manage Audible Sync**, and **Sync Now**
+when at least one account is linked. Those buttons open a modal on the Account
+page. The modal lists each linked account (label, marketplace, enabled switch,
+last sync, Sync, Rename, Disconnect), can add another account, and edits the
+user-level sync settings. The top bar is unchanged. Paths follow
+`ROUTER_BASE_PATH`. The standalone settings page has a **Back to Account** link
+to `{ROUTER_BASE_PATH}/account`.
 
 Monstrobook inserts `<script src="{ROUTER_BASE_PATH}/audible/ui-inject.js" defer>`
 into HTML served for the bundled web client only. `/api` responses, JSON, and

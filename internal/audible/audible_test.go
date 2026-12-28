@@ -56,6 +56,7 @@ type mockAudible struct {
 	failMetadata  bool
 	rejectACR     string
 	delay         time.Duration
+	metadataDelay time.Duration
 	accessToken   string
 	refreshToken  string
 	privateKeyPEM string
@@ -191,6 +192,12 @@ func (m *mockAudible) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	case strings.HasPrefix(r.URL.Path, "/1.0/content/") && strings.HasSuffix(r.URL.Path, "/metadata"):
 		m.metadataHits++
+		delay := m.metadataDelay
+		m.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		m.mu.Lock()
 		if r.Header.Get("x-adp-signature") == "" {
 			http.Error(w, "unsigned", http.StatusUnauthorized)
 			return
@@ -1277,33 +1284,43 @@ func TestUnownedLookupIsCachedAcrossPushes(t *testing.T) {
 	}
 }
 
-func TestPullItemDoesNotLookupACROrPush(t *testing.T) {
+func TestOpenQueuesBackgroundPushWhenLocalNewer(t *testing.T) {
 	r := newRig(t)
 	r.connect()
-	patched := r.do(http.MethodPatch, "/api/me/audible", `{"pullTimeoutSeconds":1}`)
-	if patched.Code != 200 {
-		t.Fatalf("patch %d %s", patched.Code, patched.Body.String())
-	}
 	now := time.Now()
-	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: now.Add(-time.Minute).UnixMilli(), Status: "Exists", ACR: "CR!PULLMUSTNOTFETCH0000000001"}
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: now.Add(-time.Minute).UnixMilli(), Status: "Exists", ACR: "CR!OPENPUSHACR000000000000001"}
 	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-open-push',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
 		novelBook, rootID, db.FromMillis(now.UnixMilli()), db.FromMillis(now.UnixMilli()))
 	testassert.NoError(t, err)
 	r.mock.mu.Lock()
-	r.mock.delay = 0
+	r.mock.metadataDelay = 2 * time.Second
 	r.mock.mu.Unlock()
 	start := time.Now()
 	r.h.PullItem(context.Background(), r.user(), novelItem, "")
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("open/play waited %s for ownership or ACR lookup", elapsed)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("open/play blocked %s on the background push", elapsed)
 	}
-	if r.mock.metadataHits != 0 {
-		t.Fatalf("open/play fetched ACR metadata %d times", r.mock.metadataHits)
+	r.wait()
+	if r.mock.putHits != 1 {
+		t.Fatalf("open with newer local position puts = %d", r.mock.putHits)
 	}
-	if r.mock.libraryItems != 0 {
-		t.Fatalf("open/play checked library ownership %d times", r.mock.libraryItems)
+	if got := r.mock.putBodies[0]["acr"]; got != "CR!OPENPUSHACR000000000000001" {
+		t.Fatalf("open push acr %v", got)
 	}
+}
+
+func TestBackgroundPushDoesNotOverwriteNewerAudible(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	now := time.Now()
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: now.Add(-time.Minute).UnixMilli(), Status: "Exists", ACR: "CR!STALELOCALACR0000000000001"}
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-stale-push',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now.UnixMilli()), db.FromMillis(now.UnixMilli()))
+	testassert.NoError(t, err)
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 80000, LastUpdated: now.Add(time.Minute).UnixMilli(), Status: "Exists", ACR: "CR!STALELOCALACR0000000000001"}
+	r.h.PushItem(rootID, novelItem, "", true)
+	r.wait()
 	if r.mock.putHits != 0 {
-		t.Fatalf("open/play pushed %d times", r.mock.putHits)
+		t.Fatal("background push overwrote a newer Audible position")
 	}
 }

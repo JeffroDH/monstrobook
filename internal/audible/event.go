@@ -79,7 +79,7 @@ func (h *Handler) PullItem(ctx context.Context, user *auth.Principal, itemID, ep
 	}
 	ctx, cancel := context.WithTimeout(ctx, pullTimeoutOf(settings))
 	defer cancel()
-	if err := h.syncItem(ctx, user, itemID, false); err != nil {
+	if err := h.syncItem(ctx, user, itemID); err != nil {
 		slog.Info("audible item pull skipped", "user", user.ID, "item", itemID, "error", err)
 	}
 }
@@ -122,7 +122,7 @@ func (h *Handler) claimPull(userID, itemID string) bool {
 	return true
 }
 
-func (h *Handler) syncItem(ctx context.Context, user *auth.Principal, itemID string, twoWay bool) error {
+func (h *Handler) syncItem(ctx context.Context, user *auth.Principal, itemID string) error {
 	lock := h.userLock(user.ID)
 	lock.Lock()
 	defer lock.Unlock()
@@ -165,10 +165,8 @@ func (h *Handler) syncItem(ctx context.Context, user *auth.Principal, itemID str
 		h.remember(user.ID, itemID, audiblePosMs, false)
 		h.notify(ctx, user)
 	case decidePush:
-		if !twoWay {
-			return nil
-		}
-		return h.pushOwners(ctx, user, book, asin, localPosMs)
+		h.PushItem(user.ID, itemID, "", true)
+		return nil
 	default:
 		if hasAudible {
 			h.remember(user.ID, itemID, audiblePosMs, false)
@@ -244,7 +242,33 @@ func (h *Handler) pushItem(ctx context.Context, user *auth.Principal, itemID str
 	if err != nil || asin == "" {
 		return err
 	}
+	if !h.localStillNewer(ctx, user, book, asin) {
+		return nil
+	}
 	return h.pushOwners(ctx, user, book, asin, posMs)
+}
+
+func (h *Handler) localStillNewer(ctx context.Context, user *auth.Principal, book libraryBook, asin string) bool {
+	owners, err := h.pullOwners(ctx, user.ID, asin)
+	if err != nil {
+		return false
+	}
+	best, hasAudible := newestOwned(owners)
+	local, err := h.progress.ReadOne(ctx, user.ID, book.ItemID, "")
+	if err != nil || local == nil {
+		return false
+	}
+	localPosMs := int64(local.CurrentTime * 1000)
+	var localMs int64
+	if local.LastUpdate != nil {
+		localMs = *local.LastUpdate
+	}
+	var audibleMs, audiblePosMs int64
+	if hasAudible {
+		audibleMs = best.pos.LastUpdated
+		audiblePosMs = best.pos.PositionMs
+	}
+	return resolveConflict(localMs, audibleMs, localPosMs, audiblePosMs, true, hasAudible) == decidePush
 }
 
 func (h *Handler) pushOwners(ctx context.Context, user *auth.Principal, book libraryBook, asin string, posMs int64) error {

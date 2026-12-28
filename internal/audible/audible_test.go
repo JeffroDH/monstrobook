@@ -44,10 +44,14 @@ type mockAudible struct {
 	getHits       int
 	putHits       int
 	metadataHits  int
+	libraryHits   int
+	libraryPages  []string
+	libraryItems  int
 	lastASINs     []string
 	putBodies     []map[string]any
 	positions     map[string]Position
 	byToken       map[string]map[string]Position
+	libraryOwned  map[string]bool
 	nextADP       int
 	includeACR    bool
 	failMetadata  bool
@@ -66,6 +70,7 @@ func newMock(t *testing.T) (*mockAudible, *httptest.Server) {
 	m := &mockAudible{
 		positions:     map[string]Position{},
 		byToken:       map[string]map[string]Position{},
+		libraryOwned:  map[string]bool{},
 		includeACR:    false,
 		accessToken:   "access-1",
 		refreshToken:  "refresh-1",
@@ -200,11 +205,11 @@ func (m *mockAudible) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		asin := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/1.0/content/"), "/metadata")
-		pos, ok := m.lookupPosition(r.Header.Get("x-adp-token"), asin)
-		if len(m.byToken) > 0 && !ok {
+		if !m.ownsASIN(r.Header.Get("x-adp-token"), asin) {
 			http.NotFound(w, r)
 			return
 		}
+		pos, _ := m.lookupPosition(r.Header.Get("x-adp-token"), asin)
 		acr := pos.ACR
 		if acr == "" {
 			acr = "CR!TEST" + asin
@@ -214,9 +219,80 @@ func (m *mockAudible) serve(w http.ResponseWriter, r *http.Request) {
 				"content_reference": map[string]any{"acr": acr},
 			},
 		})
+	case r.URL.Path == "/1.0/library":
+		m.libraryHits++
+		if r.Header.Get("x-adp-signature") == "" {
+			http.Error(w, "unsigned", http.StatusUnauthorized)
+			return
+		}
+		page := r.URL.Query().Get("page")
+		m.libraryPages = append(m.libraryPages, page)
+		if page == "" || page == "0" {
+			http.Error(w, "page must be 1-based", http.StatusBadRequest)
+			return
+		}
+		if r.URL.Query().Get("response_groups") != "product_attrs" {
+			http.Error(w, "bad library query", http.StatusBadRequest)
+			return
+		}
+		asins := m.ownedASINs(r.Header.Get("x-adp-token"))
+		items := make([]map[string]any, 0, len(asins))
+		for _, asin := range asins {
+			items = append(items, map[string]any{"asin": asin})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "total_results": len(items)})
+	case strings.HasPrefix(r.URL.Path, "/1.0/library/"):
+		m.libraryItems++
+		if r.Header.Get("x-adp-signature") == "" {
+			http.Error(w, "unsigned", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get("response_groups") != "product_attrs" {
+			http.Error(w, "bad library item query", http.StatusBadRequest)
+			return
+		}
+		asin := strings.TrimPrefix(r.URL.Path, "/1.0/library/")
+		if !m.ownsASIN(r.Header.Get("x-adp-token"), asin) {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"item": map[string]any{"asin": asin}})
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (m *mockAudible) ownsASIN(token, asin string) bool {
+	if m.libraryOwned[asin] {
+		return true
+	}
+	_, ok := m.lookupPosition(token, asin)
+	return ok
+}
+
+func (m *mockAudible) ownedASINs(token string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(asin string) {
+		if asin == "" || seen[asin] {
+			return
+		}
+		seen[asin] = true
+		out = append(out, asin)
+	}
+	for asin := range m.libraryOwned {
+		add(asin)
+	}
+	if tokenPos, found := m.byToken[token]; found {
+		for asin := range tokenPos {
+			add(asin)
+		}
+		return out
+	}
+	for asin := range m.positions {
+		add(asin)
+	}
+	return out
 }
 
 func (m *mockAudible) lookupPosition(token, asin string) (Position, bool) {
@@ -977,6 +1053,9 @@ func TestPullDoesNotFetchACR(t *testing.T) {
 	if r.mock.metadataHits != 0 {
 		t.Fatalf("pull fetched metadata %d times", r.mock.metadataHits)
 	}
+	if r.mock.libraryItems != 0 {
+		t.Fatalf("pull checked library ownership %d times", r.mock.libraryItems)
+	}
 	if r.mock.putHits != 0 {
 		t.Fatalf("pull pushed %d times", r.mock.putHits)
 	}
@@ -1173,11 +1252,36 @@ func TestSidecarDoesNotProveAccountOwnership(t *testing.T) {
 	}
 }
 
-func TestDoesNotExistIsNotOwned(t *testing.T) {
+func TestOwnedDoesNotExistIsPushed(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	r.mock.libraryOwned["B00TEST001"] = true
+	now := time.Now().UnixMilli()
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-unplayed',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now), db.FromMillis(now+30_000))
+	testassert.NoError(t, err)
+	sync := r.do(http.MethodPost, "/api/me/audible/sync", "")
+	if sync.Code != 200 {
+		t.Fatalf("sync %d %s", sync.Code, sync.Body.String())
+	}
+	if r.mock.putHits < 1 {
+		t.Fatal("owned DoesNotExist title was not pushed")
+	}
+	if len(r.mock.libraryPages) == 0 || r.mock.libraryPages[0] != "1" {
+		t.Fatalf("library paging = %v, want start at page 1", r.mock.libraryPages)
+	}
+	for _, page := range r.mock.libraryPages {
+		if page == "0" {
+			t.Fatal("library paging requested page 0")
+		}
+	}
+}
+
+func TestUnownedLibrary404IsNotPushed(t *testing.T) {
 	r := newRig(t)
 	r.connect()
 	now := time.Now().UnixMilli()
-	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-missing',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-unowned',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
 		novelBook, rootID, db.FromMillis(now), db.FromMillis(now+30_000))
 	testassert.NoError(t, err)
 	sync := r.do(http.MethodPost, "/api/me/audible/sync", "")
@@ -1185,10 +1289,35 @@ func TestDoesNotExistIsNotOwned(t *testing.T) {
 		t.Fatalf("sync %d %s", sync.Code, sync.Body.String())
 	}
 	if r.mock.putHits != 0 {
-		t.Fatal("pushed a title lastpositions marked DoesNotExist")
+		t.Fatal("pushed a title missing from the Audible library")
 	}
 	if r.mock.metadataHits != 0 {
 		t.Fatalf("unowned title requested ACR metadata %d times", r.mock.metadataHits)
+	}
+}
+
+func TestUnownedLookupIsCachedAcrossPushes(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	now := time.Now()
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-cache-miss',?,'book',100,20,0,'{"libraryItemId":"`+novelItem+`","progress":0.2}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now.UnixMilli()), db.FromMillis(now.UnixMilli()))
+	testassert.NoError(t, err)
+	r.h.PushItem(rootID, novelItem, "", true)
+	r.wait()
+	first := r.mock.libraryItems
+	if first < 1 {
+		t.Fatal("unowned push did not check library/{asin}")
+	}
+	if r.mock.putHits != 0 {
+		t.Fatal("unowned event push wrote a position")
+	}
+	_, err = r.db.Exec(context.Background(), `UPDATE mediaProgresses SET currentTime = 40, updatedAt = ? WHERE id = 'mp-cache-miss'`, db.FromMillis(now.Add(20*time.Second).UnixMilli()))
+	testassert.NoError(t, err)
+	r.h.PushItem(rootID, novelItem, "", true)
+	r.wait()
+	if r.mock.libraryItems != first {
+		t.Fatalf("negative ownership was rechecked: %d -> %d", first, r.mock.libraryItems)
 	}
 }
 
@@ -1214,6 +1343,9 @@ func TestPullItemDoesNotLookupACROrPush(t *testing.T) {
 	}
 	if r.mock.metadataHits != 0 {
 		t.Fatalf("open/play fetched ACR metadata %d times", r.mock.metadataHits)
+	}
+	if r.mock.libraryItems != 0 {
+		t.Fatalf("open/play checked library ownership %d times", r.mock.libraryItems)
 	}
 	if r.mock.putHits != 0 {
 		t.Fatalf("open/play pushed %d times", r.mock.putHits)

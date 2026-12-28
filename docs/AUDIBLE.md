@@ -88,10 +88,16 @@ request names `accountId`.
 
 - Books match Audible by `books.asin`. If that value is blank, Monstrobook
   looks for a `[B00…]` / 10-character ASIN tag in the item `relPath` or `path`.
-- An account owns an ASIN when lastpositions reports `Exists` for that title,
-  or when its ACR cache already has that ASIN. Live lastpositions returns
-  `DoesNotExist` for an unowned ASIN, and `GET /1.0/library/{asin}` returns
-  404. Library listing pages are 1-based; `page=0` is rejected. A sidecar ACR
+- An account owns an ASIN when its ACR cache already has that ASIN, or when
+  lastpositions reports `Exists`. `DoesNotExist` means the title has never
+  been played in Audible; it does not mean unowned. When a push is needed and
+  ownership is still unknown, Monstrobook checks
+  `GET /1.0/library/{asin}?response_groups=product_attrs`: the account owns
+  the title when `item.asin` matches, and does not own it on HTTP 404. A
+  full-library sync pages `GET /1.0/library` from page 1 once per account
+  instead of checking each book. Library listing pages are 1-based; `page=0`
+  is rejected. Negative ownership is remembered briefly so playback ticks do
+  not recheck it. Pull does not perform these library checks. A sidecar ACR
   does not prove ownership.
 - When more than one account owns the same ASIN, the newest Audible timestamp
   wins.

@@ -157,7 +157,6 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal, accountID 
 		}
 	}
 	owners := map[string][]ownedPos{}
-	queried := map[string]bool{}
 	for i := range accounts {
 		acc := accounts[i]
 		if !acc.Enabled {
@@ -176,7 +175,6 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal, accountID 
 			_ = h.store.saveAccount(ctx, acc)
 			continue
 		}
-		queried[acc.ID] = true
 		for _, asin := range asins {
 			pos, ok := positions[asin]
 			if !ok || !ownsPosition(pos) {
@@ -230,11 +228,7 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal, accountID 
 					continue
 				}
 				pushed := false
-				targets := owners[asin]
-				if len(targets) == 0 {
-					targets = h.unownedPushTargets(accounts, queried)
-				}
-				for _, own := range targets {
+				for _, own := range owners[asin] {
 					if _, ok := h.pushAccount(ctx, user, book, own.acc, asin, localPosMs); ok {
 						pushed = true
 					}
@@ -268,17 +262,10 @@ type ownedPos struct {
 }
 
 func ownsPosition(pos Position) bool {
-	return strings.EqualFold(pos.Status, "Exists") || pos.Status == ""
-}
-
-func (h *Handler) unownedPushTargets(accounts []Account, queried map[string]bool) []ownedPos {
-	var out []ownedPos
-	for _, acc := range accounts {
-		if acc.Enabled && queried[acc.ID] {
-			out = append(out, ownedPos{acc: acc})
-		}
+	if strings.EqualFold(pos.Status, "DoesNotExist") {
+		return false
 	}
-	return out
+	return strings.EqualFold(pos.Status, "Exists") || pos.Status == ""
 }
 
 type acrSource int

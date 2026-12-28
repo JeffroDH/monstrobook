@@ -58,7 +58,9 @@ sync of one book at a time:
   enabled linked accounts that own the ASIN. Newest timestamp wins. Play
   waits for the pull so the session starts at the fresh position.
 - Play waits at most the user's pull timeout (default 3 seconds, range 1–30).
-  If Audible is slow, playback continues with the local position.
+  If Audible is slow, playback continues with the local position. Opening or
+  playing a book only pulls. Ownership probes and ACR lookups run on the
+  background push path and do not extend that timeout.
 - The same user/item is not pulled again for 45 seconds, so UI refreshes do
   not spam Audible.
 - While a session is playing, `POST /api/session/{id}/sync` queues a push of
@@ -87,8 +89,10 @@ request names `accountId`.
 - Books match Audible by `books.asin`. If that value is blank, Monstrobook
   looks for a `[B00…]` / 10-character ASIN tag in the item `relPath` or `path`.
 - An account owns an ASIN when lastpositions reports `Exists` for that title,
-  or when its ACR cache already has that ASIN. If neither is known, a push
-  asks content metadata and treats a returned ACR as ownership.
+  or when its ACR cache already has that ASIN. Live lastpositions returns
+  `DoesNotExist` for an unowned ASIN, and `GET /1.0/library/{asin}` returns
+  404. Library listing pages are 1-based; `page=0` is rejected. A sidecar ACR
+  does not prove ownership.
 - When more than one account owns the same ASIN, the newest Audible timestamp
   wins.
 - Pull: `GET /1.0/annotations/lastpositions?asins=…`, chunked in groups of 25.

@@ -261,40 +261,29 @@ func (c *apiClient) putPosition(ctx context.Context, m Marketplace, cred credent
 	return c.signedJSON(ctx, m, cred, http.MethodPut, "/1.0/lastpositions/"+url.PathEscape(asin), body, nil)
 }
 
-func (c *apiClient) licenseACR(ctx context.Context, m Marketplace, cred credentials, asin string) (string, credentials, error) {
-	body := map[string]any{
-		"supported_drm_types": []string{"Mpeg", "Adrm"},
-		"quality":             "High",
-		"consumption_type":    "Streaming",
-		"response_groups":     "content_reference, last_position_heard",
-	}
-	var raw map[string]any
-	cred, err := c.signedJSON(ctx, m, cred, http.MethodPost, "/1.0/content/"+url.PathEscape(asin)+"/licenserequest", body, &raw)
+type contentMetadataResponse struct {
+	ContentMetadata struct {
+		ContentReference struct {
+			ACR string `json:"acr"`
+		} `json:"content_reference"`
+	} `json:"content_metadata"`
+}
+
+// contentACR reads the Audible Content Reference required by PUT lastpositions.
+// Live lastpositions and library responses omit acr; this metadata call returns
+// content_metadata.content_reference.acr for a title the account can access.
+func (c *apiClient) contentACR(ctx context.Context, m Marketplace, cred credentials, asin string) (string, credentials, error) {
+	path := "/1.0/content/" + url.PathEscape(asin) + "/metadata?" + url.Values{
+		"response_groups": {"content_reference"},
+		"drm_type":        {"Adrm"},
+		"quality":         {"High"},
+	}.Encode()
+	var resp contentMetadataResponse
+	cred, err := c.signedJSON(ctx, m, cred, http.MethodGet, path, nil, &resp)
 	if err != nil {
 		return "", cred, err
 	}
-	return findACR(raw), cred, nil
-}
-
-func findACR(v any) string {
-	switch t := v.(type) {
-	case map[string]any:
-		if acr, ok := t["acr"].(string); ok && acr != "" {
-			return acr
-		}
-		for _, child := range t {
-			if acr := findACR(child); acr != "" {
-				return acr
-			}
-		}
-	case []any:
-		for _, child := range t {
-			if acr := findACR(child); acr != "" {
-				return acr
-			}
-		}
-	}
-	return ""
+	return resp.ContentMetadata.ContentReference.ACR, cred, nil
 }
 
 func (c *apiClient) signedJSON(ctx context.Context, m Marketplace, cred credentials, method, path string, body any, dest any) (credentials, error) {

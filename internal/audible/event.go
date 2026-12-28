@@ -74,7 +74,7 @@ func (h *Handler) PullItem(ctx context.Context, user *auth.Principal, itemID, ep
 	}
 	ctx, cancel := context.WithTimeout(ctx, pullTimeoutOf(settings))
 	defer cancel()
-	if err := h.syncItem(ctx, user, itemID, true); err != nil {
+	if err := h.syncItem(ctx, user, itemID, false); err != nil {
 		slog.Info("audible item pull skipped", "user", user.ID, "item", itemID, "error", err)
 	}
 }
@@ -291,7 +291,7 @@ func (h *Handler) pushTargets(ctx context.Context, userID, asin string) ([]owned
 		}
 		return out, nil
 	}
-	var owned, unknown []ownedPos
+	var owned []ownedPos
 	for _, acc := range accounts {
 		if !acc.Enabled {
 			continue
@@ -315,14 +315,8 @@ func (h *Handler) pushTargets(ctx context.Context, userID, asin string) ([]owned
 			owned = append(owned, ownedPos{acc: acc, pos: pos})
 			continue
 		}
-		if !ok {
-			unknown = append(unknown, ownedPos{acc: acc})
-		}
 	}
-	if len(owned) > 0 {
-		return owned, nil
-	}
-	return unknown, nil
+	return owned, nil
 }
 
 func (h *Handler) allowPush(userID, itemID string, posMs int64, flush bool) bool {

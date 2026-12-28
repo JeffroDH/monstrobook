@@ -139,6 +139,12 @@ func (m *mockAudible) serve(w http.ResponseWriter, r *http.Request) {
 				pos, ok = tokenPos[asin]
 			}
 			if !ok {
+				annots = append(annots, map[string]any{
+					"asin": asin,
+					"last_position_heard": map[string]any{
+						"status": "DoesNotExist",
+					},
+				})
 				continue
 			}
 			updated := time.UnixMilli(pos.LastUpdated).UTC().Format("2006-01-02 15:04:05.000")
@@ -1120,5 +1126,52 @@ func TestSidecarDoesNotProveAccountOwnership(t *testing.T) {
 	}
 	if r.mock.metadataHits != 0 {
 		t.Fatalf("owning sidecar push requested metadata %d times", r.mock.metadataHits)
+	}
+}
+
+func TestDoesNotExistIsNotOwned(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	now := time.Now().UnixMilli()
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-missing',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now), db.FromMillis(now+30_000))
+	testassert.NoError(t, err)
+	sync := r.do(http.MethodPost, "/api/me/audible/sync", "")
+	if sync.Code != 200 {
+		t.Fatalf("sync %d %s", sync.Code, sync.Body.String())
+	}
+	if r.mock.putHits != 0 {
+		t.Fatal("pushed a title lastpositions marked DoesNotExist")
+	}
+	if r.mock.metadataHits != 0 {
+		t.Fatalf("unowned title requested ACR metadata %d times", r.mock.metadataHits)
+	}
+}
+
+func TestPullItemDoesNotLookupACROrPush(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	patched := r.do(http.MethodPatch, "/api/me/audible", `{"pullTimeoutSeconds":1}`)
+	if patched.Code != 200 {
+		t.Fatalf("patch %d %s", patched.Code, patched.Body.String())
+	}
+	now := time.Now()
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: now.Add(-time.Minute).UnixMilli(), Status: "Exists", ACR: "CR!PULLMUSTNOTFETCH0000000001"}
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-open-push',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now.UnixMilli()), db.FromMillis(now.UnixMilli()))
+	testassert.NoError(t, err)
+	r.mock.mu.Lock()
+	r.mock.delay = 0
+	r.mock.mu.Unlock()
+	start := time.Now()
+	r.h.PullItem(context.Background(), r.user(), novelItem, "")
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("open/play waited %s for ownership or ACR lookup", elapsed)
+	}
+	if r.mock.metadataHits != 0 {
+		t.Fatalf("open/play fetched ACR metadata %d times", r.mock.metadataHits)
+	}
+	if r.mock.putHits != 0 {
+		t.Fatalf("open/play pushed %d times", r.mock.putHits)
 	}
 }

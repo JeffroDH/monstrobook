@@ -1362,9 +1362,36 @@ func TestBackgroundPushDoesNotOverwriteNewerAudible(t *testing.T) {
 		novelBook, rootID, db.FromMillis(now.UnixMilli()), db.FromMillis(now.UnixMilli()))
 	testassert.NoError(t, err)
 	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 80000, LastUpdated: now.Add(time.Minute).UnixMilli(), Status: "Exists", ACR: "CR!STALELOCALACR0000000000001"}
-	r.h.PushItem(rootID, novelItem, "", true)
-	r.wait()
+	if err := r.h.pushItem(context.Background(), r.user(), novelItem, true, true); err != nil {
+		t.Fatal(err)
+	}
 	if r.mock.putHits != 0 {
 		t.Fatal("background push overwrote a newer Audible position")
+	}
+}
+
+func TestCloseFlushWithinDeadbandStillPushes(t *testing.T) {
+	var now atomic.Int64
+	now.Store(time.Now().UnixNano())
+	stamp := func() time.Time { return time.Unix(0, now.Load()) }
+	r := newRig(t)
+	r.h.client.setNow(stamp)
+	r.connect()
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: stamp().Add(-time.Minute).UnixMilli(), Status: "Exists", ACR: "ACR1"}
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-flush-deadband',?,'book',100,20,0,'{"libraryItemId":"`+novelItem+`","progress":0.2}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(stamp().UnixMilli()), db.FromMillis(stamp().UnixMilli()))
+	testassert.NoError(t, err)
+	r.h.PushItem(rootID, novelItem, "", false)
+	r.wait()
+	if _, puts := r.mock.hits(); puts != 1 {
+		t.Fatalf("first playback push puts = %d", puts)
+	}
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 20000, LastUpdated: stamp().UnixMilli(), Status: "Exists", ACR: "ACR1"}
+	_, err = r.db.Exec(context.Background(), `UPDATE mediaProgresses SET currentTime = 40, updatedAt = ? WHERE id = 'mp-flush-deadband'`, db.FromMillis(stamp().Add(2*time.Second).UnixMilli()))
+	testassert.NoError(t, err)
+	r.h.PushItem(rootID, novelItem, "", true)
+	r.wait()
+	if _, puts := r.mock.hits(); puts != 2 {
+		t.Fatalf("close flush within deadband puts = %d", puts)
 	}
 }

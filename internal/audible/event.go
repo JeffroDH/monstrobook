@@ -87,6 +87,10 @@ func (h *Handler) PullItem(ctx context.Context, user *auth.Principal, itemID, ep
 // PushItem queues a single-book Audible push. Playback ticks are throttled;
 // flush sends immediately when the position moved past the deadband.
 func (h *Handler) PushItem(userID, itemID, episodeID string, flush bool) {
+	h.queuePush(userID, itemID, episodeID, flush, false)
+}
+
+func (h *Handler) queuePush(userID, itemID, episodeID string, flush, recheck bool) {
 	if h == nil || userID == "" || itemID == "" || episodeID != "" {
 		return
 	}
@@ -99,7 +103,7 @@ func (h *Handler) PushItem(userID, itemID, episodeID string, flush bool) {
 		if err != nil {
 			return
 		}
-		if err := h.pushItem(ctx, user, itemID, flush); err != nil && ctx.Err() == nil {
+		if err := h.pushItem(ctx, user, itemID, flush, recheck); err != nil && ctx.Err() == nil {
 			slog.Info("audible item push skipped", "user", userID, "item", itemID, "error", err)
 		}
 	}()
@@ -165,7 +169,7 @@ func (h *Handler) syncItem(ctx context.Context, user *auth.Principal, itemID str
 		h.remember(user.ID, itemID, audiblePosMs, false)
 		h.notify(ctx, user)
 	case decidePush:
-		h.PushItem(user.ID, itemID, "", true)
+		h.queuePush(user.ID, itemID, "", true, true)
 		return nil
 	default:
 		if hasAudible {
@@ -222,7 +226,7 @@ func (h *Handler) pullOwners(ctx context.Context, userID, asin string) ([]ownedP
 	return out, nil
 }
 
-func (h *Handler) pushItem(ctx context.Context, user *auth.Principal, itemID string, flush bool) error {
+func (h *Handler) pushItem(ctx context.Context, user *auth.Principal, itemID string, flush, recheck bool) error {
 	local, err := h.progress.ReadOne(ctx, user.ID, itemID, "")
 	if err != nil || local == nil {
 		return err
@@ -242,7 +246,7 @@ func (h *Handler) pushItem(ctx context.Context, user *auth.Principal, itemID str
 	if err != nil || asin == "" {
 		return err
 	}
-	if !h.localStillNewer(ctx, user, book, asin) {
+	if recheck && !h.localStillNewer(ctx, user, book, asin) {
 		return nil
 	}
 	return h.pushOwners(ctx, user, book, asin, posMs)

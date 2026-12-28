@@ -59,8 +59,10 @@ sync of one book at a time:
   waits for the pull so the session starts at the fresh position.
 - Play waits at most the user's pull timeout (default 3 seconds, range 1–30).
   If Audible is slow, playback continues with the local position. Opening or
-  playing a book only pulls. Ownership probes and ACR lookups run on the
-  background push path and do not extend that timeout.
+  playing a book pulls on that timeout. If the local position is newer,
+  Monstrobook queues a background push instead of waiting for ACR or
+  ownership lookups. That push rechecks Audible and does not overwrite a
+  newer remote position.
 - The same user/item is not pulled again for 45 seconds, so UI refreshes do
   not spam Audible.
 - While a session is playing, `POST /api/session/{id}/sync` queues a push of

@@ -62,8 +62,10 @@ sync of one book at a time:
 - The same user/item is not pulled again for 45 seconds, so UI refreshes do
   not spam Audible.
 - While a session is playing, `POST /api/session/{id}/sync` queues a push of
-  that title to every enabled linked account that owns an ACR for the ASIN.
-  Pushes are throttled to once every 3 minutes per user/item.
+  that title to every enabled linked account that owns the ASIN.
+  Pushes are throttled to once every 3 minutes per user/item. Failed or
+  skipped pushes use the same throttle so playback ticks do not retry Audible
+  on every update.
 - Session close, idle reap, offline local-session upload, and
   `PATCH /api/me/progress/{id}` flush promptly when the position moved by at
   least 5 seconds since the last Audible sync.
@@ -84,13 +86,25 @@ request names `accountId`.
 
 - Books match Audible by `books.asin`. If that value is blank, Monstrobook
   looks for a `[B00…]` / 10-character ASIN tag in the item `relPath` or `path`.
-- An account owns an ASIN when its ACR cache has that ASIN. If the cache is
-  empty for the ASIN, Monstrobook queries the enabled linked accounts.
+- An account owns an ASIN when lastpositions reports `Exists` for that title,
+  or when its ACR cache already has that ASIN. If neither is known, a push
+  asks content metadata and treats a returned ACR as ownership.
 - When more than one account owns the same ASIN, the newest Audible timestamp
   wins.
 - Pull: `GET /1.0/annotations/lastpositions?asins=…`, chunked in groups of 25.
+  Live lastpositions responses include `position_ms`, `last_updated`, and
+  `status`, and do not include `acr`. Pull does not fetch ACR.
 - Push: `PUT /1.0/lastpositions/{asin}` with `asin`, `position_ms`, and `acr`.
-  An account without an ACR for that ASIN is skipped.
+  ACR lookup runs only when a push is needed, in this order: the saved ACR
+  cache, Libation's sidecar `<title> [<ASIN>].metadata.json` beside the audio
+  file (`ContentReference.acr` when `ContentReference.asin` matches), then
+  `GET /1.0/content/{asin}/metadata?response_groups=content_reference&drm_type=Adrm&quality=High`
+  (`content_metadata.content_reference.acr`). The chosen ACR is cached per
+  account and ASIN. The sidecar is read-only; Monstrobook never writes the
+  media folder. Sidecar ACR is encoding-specific, so a rejected sidecar push
+  falls back to the Audible metadata ACR and replaces the cache. A sidecar
+  does not prove account ownership. An account without an ACR for that ASIN
+  is skipped and the skip is logged.
 - Newest timestamp wins. Differences under 5 seconds are ignored so the two
   sides do not ping-pong.
 - Access tokens refresh automatically through `POST /auth/token` and the new

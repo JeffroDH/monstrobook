@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -27,10 +26,11 @@ type itemKey struct {
 }
 
 type itemState struct {
-	lastPull   time.Time
-	lastPush   time.Time
-	lastPosMs  int64
-	haveSynced bool
+	lastPull    time.Time
+	lastPush    time.Time
+	lastAttempt time.Time
+	lastPosMs   int64
+	haveSynced  bool
 }
 
 func (h *Handler) clock() time.Time {
@@ -208,7 +208,7 @@ func (h *Handler) pullOwners(ctx context.Context, userID, asin string) ([]ownedP
 			continue
 		}
 		pos, ok := positions[asin]
-		if !ok || (!strings.EqualFold(pos.Status, "Exists") && pos.Status != "") {
+		if !ok || !ownsPosition(pos) {
 			continue
 		}
 		if pos.ACR != "" {
@@ -243,52 +243,86 @@ func (h *Handler) pushItem(ctx context.Context, user *auth.Principal, itemID str
 }
 
 func (h *Handler) pushOwners(ctx context.Context, user *auth.Principal, book libraryBook, asin string, posMs int64) error {
-	accounts, err := h.store.listAccounts(ctx, user.ID)
+	targets, err := h.pushTargets(ctx, user.ID, asin)
 	if err != nil {
 		return err
 	}
 	pushed := false
+	failed := false
+	for _, own := range targets {
+		if _, ok := h.pushAccount(ctx, user, book, own.acc, asin, posMs); ok {
+			pushed = true
+		} else {
+			failed = true
+		}
+	}
+	if pushed {
+		h.remember(user.ID, book.ItemID, posMs, true)
+		return nil
+	}
+	if failed || len(targets) == 0 {
+		h.rememberAttempt(user.ID, book.ItemID)
+		if len(targets) == 0 {
+			slog.Info("audible push skipped", "user", user.ID, "asin", asin, "reason", "no owning account")
+		}
+	}
+	return nil
+}
+
+func (h *Handler) pushTargets(ctx context.Context, userID, asin string) ([]ownedPos, error) {
+	accounts, err := h.store.listAccounts(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	ownerIDs, err := h.store.ownersOf(ctx, userID, asin)
+	if err != nil {
+		return nil, err
+	}
+	known := map[string]bool{}
+	for _, id := range ownerIDs {
+		known[id] = true
+	}
+	if len(ownerIDs) > 0 {
+		var out []ownedPos
+		for _, acc := range accounts {
+			if acc.Enabled && known[acc.ID] {
+				out = append(out, ownedPos{acc: acc})
+			}
+		}
+		return out, nil
+	}
+	var owned, unknown []ownedPos
 	for _, acc := range accounts {
 		if !acc.Enabled {
-			continue
-		}
-		acr, _ := h.store.cachedACR(ctx, acc.ID, asin)
-		if acr == "" {
-			market, err := lookupMarketplace(acc.Marketplace)
-			if err != nil {
-				continue
-			}
-			positions, cred, posErr := h.client.lastPositions(ctx, market, acc.Credentials, []string{asin})
-			acc.Credentials = cred
-			_ = h.store.saveAccount(ctx, acc)
-			if posErr != nil {
-				continue
-			}
-			acr = positions[asin].ACR
-			if acr != "" {
-				_ = h.store.putACR(ctx, acc.ID, asin, acr)
-			}
-		}
-		if acr == "" {
 			continue
 		}
 		market, err := lookupMarketplace(acc.Marketplace)
 		if err != nil {
 			continue
 		}
-		cred, err := h.client.putPosition(ctx, market, acc.Credentials, asin, acr, posMs)
+		positions, cred, posErr := h.client.lastPositions(ctx, market, acc.Credentials, []string{asin})
 		acc.Credentials = cred
 		_ = h.store.saveAccount(ctx, acc)
-		if err != nil {
-			slog.Info("audible item push account skipped", "account", acc.ID, "error", err)
+		if posErr != nil {
+			slog.Info("audible item push account skipped", "account", acc.ID, "error", posErr)
 			continue
 		}
-		pushed = true
+		pos, ok := positions[asin]
+		if ok && ownsPosition(pos) {
+			if pos.ACR != "" {
+				_ = h.store.putACR(ctx, acc.ID, asin, pos.ACR)
+			}
+			owned = append(owned, ownedPos{acc: acc, pos: pos})
+			continue
+		}
+		if !ok {
+			unknown = append(unknown, ownedPos{acc: acc})
+		}
 	}
-	if pushed {
-		h.remember(user.ID, book.ItemID, posMs, true)
+	if len(owned) > 0 {
+		return owned, nil
 	}
-	return nil
+	return unknown, nil
 }
 
 func (h *Handler) allowPush(userID, itemID string, posMs int64, flush bool) bool {
@@ -303,9 +337,17 @@ func (h *Handler) allowPush(userID, itemID string, posMs int64, flush bool) bool
 	if !moved {
 		return false
 	}
-	if !flush && !st.lastPush.IsZero() && now.Sub(st.lastPush) < pushEvery {
-		return false
+	if !flush {
+		last := st.lastPush
+		if st.lastAttempt.After(last) {
+			last = st.lastAttempt
+		}
+		if !last.IsZero() && now.Sub(last) < pushEvery {
+			return false
+		}
 	}
+	st.lastAttempt = now
+	h.items[itemKey{userID, itemID}] = st
 	return true
 }
 
@@ -320,8 +362,22 @@ func (h *Handler) remember(userID, itemID string, posMs int64, pushed bool) {
 	st.lastPosMs = posMs
 	st.haveSynced = true
 	if pushed {
-		st.lastPush = h.clock()
+		now := h.clock()
+		st.lastPush = now
+		st.lastAttempt = now
 	}
+	h.items[key] = st
+}
+
+func (h *Handler) rememberAttempt(userID, itemID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.items == nil {
+		h.items = map[itemKey]itemState{}
+	}
+	key := itemKey{userID, itemID}
+	st := h.items[key]
+	st.lastAttempt = h.clock()
 	h.items[key] = st
 }
 
@@ -339,7 +395,7 @@ func (h *Handler) readyBook(ctx context.Context, user *auth.Principal, itemID st
 func (h *Handler) bookByItem(ctx context.Context, itemID string) (libraryBook, error) {
 	var row libraryBook
 	err := h.db.Get(ctx, &row, `SELECT li.id AS itemId, li.mediaId, li.libraryId, li.path, li.relPath,
-       b.asin, b.duration, b.explicit, b.tags
+       b.asin, b.title, b.duration, b.explicit, b.tags
 FROM libraryItems li
 JOIN books b ON b.id = li.mediaId
 WHERE li.id = ? AND li.mediaType = 'book' AND IFNULL(li.isMissing, 0) = 0`, itemID)

@@ -43,14 +43,15 @@ type mockAudible struct {
 	refreshHits   int
 	getHits       int
 	putHits       int
-	licenseHits   int
+	metadataHits  int
 	lastASINs     []string
 	putBodies     []map[string]any
 	positions     map[string]Position
 	byToken       map[string]map[string]Position
 	nextADP       int
 	includeACR    bool
-	failLicense   bool
+	failMetadata  bool
+	rejectACR     string
 	delay         time.Duration
 	accessToken   string
 	refreshToken  string
@@ -65,7 +66,7 @@ func newMock(t *testing.T) (*mockAudible, *httptest.Server) {
 	m := &mockAudible{
 		positions:     map[string]Position{},
 		byToken:       map[string]map[string]Position{},
-		includeACR:    true,
+		includeACR:    false,
 		accessToken:   "access-1",
 		refreshToken:  "refresh-1",
 		privateKeyPEM: string(pemBytes),
@@ -141,36 +142,84 @@ func (m *mockAudible) serve(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				continue
 			}
+			updated := time.UnixMilli(pos.LastUpdated).UTC().Format("2006-01-02 15:04:05.000")
 			annot := map[string]any{
 				"asin": asin,
 				"last_position_heard": map[string]any{
 					"status":       pos.Status,
 					"position_ms":  pos.PositionMs,
-					"last_updated": pos.LastUpdated,
+					"last_updated": updated,
 				},
 			}
-			if m.includeACR {
+			if m.includeACR && pos.ACR != "" {
 				annot["acr"] = pos.ACR
 			}
 			annots = append(annots, annot)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"asin_last_position_heard_annots": annots})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"asin_last_position_heard_annots": annots,
+			"response_groups":                 []string{"always-returned"},
+		})
 	case strings.HasPrefix(r.URL.Path, "/1.0/lastpositions/"):
-		m.putHits++
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		m.putBodies = append(m.putBodies, body)
-		w.WriteHeader(http.StatusOK)
-	case strings.Contains(r.URL.Path, "/licenserequest"):
-		m.licenseHits++
-		if m.failLicense {
-			http.Error(w, "no license", http.StatusForbidden)
+		if r.Header.Get("x-adp-signature") == "" {
+			http.Error(w, "unsigned", http.StatusUnauthorized)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"content_metadata": map[string]any{"content_reference": map[string]any{"acr": "ACR-LICENSE"}}})
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		acr, _ := body["acr"].(string)
+		if acr == "" {
+			http.Error(w, "missing acr", http.StatusBadRequest)
+			return
+		}
+		if m.rejectACR != "" && acr == m.rejectACR {
+			http.Error(w, "rejected acr", http.StatusBadRequest)
+			return
+		}
+		m.putHits++
+		m.putBodies = append(m.putBodies, body)
+		w.WriteHeader(http.StatusOK)
+	case strings.HasPrefix(r.URL.Path, "/1.0/content/") && strings.HasSuffix(r.URL.Path, "/metadata"):
+		m.metadataHits++
+		if r.Header.Get("x-adp-signature") == "" {
+			http.Error(w, "unsigned", http.StatusUnauthorized)
+			return
+		}
+		if m.failMetadata {
+			http.Error(w, "no metadata", http.StatusForbidden)
+			return
+		}
+		if r.URL.Query().Get("response_groups") != "content_reference" || r.URL.Query().Get("drm_type") != "Adrm" || r.URL.Query().Get("quality") != "High" {
+			http.Error(w, "bad metadata query", http.StatusBadRequest)
+			return
+		}
+		asin := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/1.0/content/"), "/metadata")
+		pos, ok := m.lookupPosition(r.Header.Get("x-adp-token"), asin)
+		if len(m.byToken) > 0 && !ok {
+			http.NotFound(w, r)
+			return
+		}
+		acr := pos.ACR
+		if acr == "" {
+			acr = "CR!TEST" + asin
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content_metadata": map[string]any{
+				"content_reference": map[string]any{"acr": acr},
+			},
+		})
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (m *mockAudible) lookupPosition(token, asin string) (Position, bool) {
+	if tokenPos, found := m.byToken[token]; found {
+		pos, ok := tokenPos[asin]
+		return pos, ok
+	}
+	pos, ok := m.positions[asin]
+	return pos, ok
 }
 
 type rig struct {
@@ -513,7 +562,7 @@ func TestMissingACRDoesNotFailSync(t *testing.T) {
 	r := newRig(t)
 	r.connect()
 	r.mock.includeACR = false
-	r.mock.failLicense = true
+	r.mock.failMetadata = true
 	now := time.Now().UnixMilli()
 	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-audible',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
 		novelBook, rootID, db.FromMillis(now), db.FromMillis(now+30_000))
@@ -853,4 +902,267 @@ func TestSidecarDoesNotTouchABSDatabase(t *testing.T) {
 	raw, err := sql.Open("sqlite", filepath.Join(r.dir, "audible.sqlite"))
 	testassert.NoError(t, err)
 	t.Cleanup(func() { _ = raw.Close() })
+}
+
+func TestPushWhenLastPositionsHasNoACR(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	now := time.Now().UnixMilli()
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-noacr',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now), db.FromMillis(now+30_000))
+	testassert.NoError(t, err)
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: now, Status: "Exists", ACR: "CR!ARYK6CAPHN6G7BFZGYS21BT3V1HC"}
+	sync := r.do(http.MethodPost, "/api/me/audible/sync", "")
+	if sync.Code != 200 {
+		t.Fatalf("sync %d %s", sync.Code, sync.Body.String())
+	}
+	var result SyncResult
+	testassert.NoError(t, json.Unmarshal(sync.Body.Bytes(), &result))
+	if result.Pushed < 1 || r.mock.putHits < 1 {
+		t.Fatalf("expected push without lastpositions acr, result %+v puts %d metadata %d", result, r.mock.putHits, r.mock.metadataHits)
+	}
+	if got := r.mock.putBodies[len(r.mock.putBodies)-1]["acr"]; got != "CR!ARYK6CAPHN6G7BFZGYS21BT3V1HC" {
+		t.Fatalf("put acr %v", got)
+	}
+	if r.mock.metadataHits < 1 {
+		t.Fatal("push did not resolve ACR from content metadata")
+	}
+	acr, err := r.h.store.cachedACR(context.Background(), r.account().ID, "B00TEST001")
+	testassert.NoError(t, err)
+	if acr != "CR!ARYK6CAPHN6G7BFZGYS21BT3V1HC" {
+		t.Fatalf("cached acr %q", acr)
+	}
+}
+
+func TestEventPushResolvesMetadataACR(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	now := time.Now()
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: now.Add(-time.Minute).UnixMilli(), Status: "Exists", ACR: "CR!EVENTACR000000000000000001"}
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-event-acr',?,'book',100,20,0,'{"libraryItemId":"`+novelItem+`","progress":0.2}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now.UnixMilli()), db.FromMillis(now.UnixMilli()))
+	testassert.NoError(t, err)
+	r.h.PushItem(rootID, novelItem, "", true)
+	r.wait()
+	if r.mock.putHits != 1 {
+		t.Fatalf("event push puts = %d metadata = %d", r.mock.putHits, r.mock.metadataHits)
+	}
+	if got := r.mock.putBodies[0]["acr"]; got != "CR!EVENTACR000000000000000001" {
+		t.Fatalf("event put acr %v", got)
+	}
+	before := r.mock.metadataHits
+	_, err = r.db.Exec(context.Background(), `UPDATE mediaProgresses SET currentTime = 40, updatedAt = ? WHERE id = 'mp-event-acr'`, db.FromMillis(now.Add(20*time.Second).UnixMilli()))
+	testassert.NoError(t, err)
+	r.h.PushItem(rootID, novelItem, "", true)
+	r.wait()
+	if r.mock.putHits != 2 {
+		t.Fatalf("cached ACR flush puts = %d", r.mock.putHits)
+	}
+	if r.mock.metadataHits != before {
+		t.Fatalf("cached ACR was fetched again: %d -> %d", before, r.mock.metadataHits)
+	}
+}
+
+func TestPullDoesNotFetchACR(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 33000, LastUpdated: time.Now().UnixMilli(), Status: "Exists", ACR: "CR!PULLSHOULDNOTUSE000000001"}
+	r.h.PullItem(context.Background(), r.user(), novelItem, "")
+	if r.mock.metadataHits != 0 {
+		t.Fatalf("pull fetched metadata %d times", r.mock.metadataHits)
+	}
+	if r.mock.putHits != 0 {
+		t.Fatalf("pull pushed %d times", r.mock.putHits)
+	}
+}
+
+func TestSkippedPushIsThrottled(t *testing.T) {
+	var now atomic.Int64
+	now.Store(time.Now().UnixNano())
+	stamp := func() time.Time { return time.Unix(0, now.Load()) }
+	r := newRig(t)
+	r.h.client.setNow(stamp)
+	r.connect()
+	r.mock.failMetadata = true
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: stamp().Add(-time.Minute).UnixMilli(), Status: "Exists"}
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-skip',?,'book',100,20,0,'{"libraryItemId":"`+novelItem+`","progress":0.2}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(stamp().UnixMilli()), db.FromMillis(stamp().UnixMilli()))
+	testassert.NoError(t, err)
+	r.h.PushItem(rootID, novelItem, "", false)
+	r.wait()
+	if r.mock.putHits != 0 {
+		t.Fatal("push happened without acr")
+	}
+	first := r.mock.metadataHits
+	if first < 1 {
+		t.Fatal("skipped push did not attempt ACR lookup")
+	}
+	_, err = r.db.Exec(context.Background(), `UPDATE mediaProgresses SET currentTime = 40, updatedAt = ? WHERE id = 'mp-skip'`, db.FromMillis(stamp().Add(20*time.Second).UnixMilli()))
+	testassert.NoError(t, err)
+	r.h.PushItem(rootID, novelItem, "", false)
+	r.wait()
+	if r.mock.metadataHits != first {
+		t.Fatalf("playback tick retried ACR lookup: %d -> %d", first, r.mock.metadataHits)
+	}
+}
+
+func (r *rig) placeSidecar(asin, sidecarASIN, acr string) string {
+	r.t.Helper()
+	dir := r.t.TempDir()
+	name := "Single File Novel [" + asin + "].metadata.json"
+	body := `{"title":"Single File Novel","ContentReference":{"acr":"` + acr + `","asin":"` + sidecarASIN + `"}}`
+	path := filepath.Join(dir, name)
+	testassert.NoError(r.t, os.WriteFile(path, []byte(body), 0o600))
+	_, err := r.db.Exec(context.Background(), `UPDATE libraryItems SET path = ? WHERE id = ?`, dir, novelItem)
+	testassert.NoError(r.t, err)
+	return path
+}
+
+func TestSidecarACRUsedBeforeMetadata(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	sidecar := r.placeSidecar("B00TEST001", "B00TEST001", "CR!SIDECARACR00000000000000001")
+	before, err := os.ReadFile(sidecar)
+	testassert.NoError(t, err)
+	now := time.Now().UnixMilli()
+	_, err = r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-sidecar',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now), db.FromMillis(now+30_000))
+	testassert.NoError(t, err)
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: now, Status: "Exists", ACR: "CR!METADATASHOLDNOTBEUSED0001"}
+	sync := r.do(http.MethodPost, "/api/me/audible/sync", "")
+	if sync.Code != 200 {
+		t.Fatalf("sync %d %s", sync.Code, sync.Body.String())
+	}
+	if r.mock.putHits < 1 {
+		t.Fatalf("sidecar push puts = %d", r.mock.putHits)
+	}
+	if got := r.mock.putBodies[len(r.mock.putBodies)-1]["acr"]; got != "CR!SIDECARACR00000000000000001" {
+		t.Fatalf("put acr %v", got)
+	}
+	if r.mock.metadataHits != 0 {
+		t.Fatalf("sidecar ACR still requested metadata %d times", r.mock.metadataHits)
+	}
+	acr, err := r.h.store.cachedACR(context.Background(), r.account().ID, "B00TEST001")
+	testassert.NoError(t, err)
+	if acr != "CR!SIDECARACR00000000000000001" {
+		t.Fatalf("cached sidecar acr %q", acr)
+	}
+	after, err := os.ReadFile(sidecar)
+	testassert.NoError(t, err)
+	if string(after) != string(before) {
+		t.Fatal("sidecar file was modified")
+	}
+}
+
+func TestSidecarASINMismatchFallsBackToMetadata(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	r.placeSidecar("B00TEST001", "B00OTHER001", "CR!WRONGASINACR00000000000001")
+	now := time.Now().UnixMilli()
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-mismatch',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now), db.FromMillis(now+30_000))
+	testassert.NoError(t, err)
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: now, Status: "Exists", ACR: "CR!METADATAACR000000000000001"}
+	sync := r.do(http.MethodPost, "/api/me/audible/sync", "")
+	if sync.Code != 200 {
+		t.Fatalf("sync %d %s", sync.Code, sync.Body.String())
+	}
+	if r.mock.metadataHits < 1 {
+		t.Fatal("mismatched sidecar ASIN did not fall through to metadata")
+	}
+	if got := r.mock.putBodies[len(r.mock.putBodies)-1]["acr"]; got != "CR!METADATAACR000000000000001" {
+		t.Fatalf("put acr %v", got)
+	}
+}
+
+func TestCachedACRWinsOverSidecar(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	r.placeSidecar("B00TEST001", "B00TEST001", "CR!SIDECARACR00000000000000001")
+	testassert.NoError(t, r.h.store.putACR(context.Background(), r.account().ID, "B00TEST001", "CR!CACHEDACR000000000000000001"))
+	now := time.Now().UnixMilli()
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-cache',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now), db.FromMillis(now+30_000))
+	testassert.NoError(t, err)
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: now, Status: "Exists"}
+	sync := r.do(http.MethodPost, "/api/me/audible/sync", "")
+	if sync.Code != 200 {
+		t.Fatalf("sync %d %s", sync.Code, sync.Body.String())
+	}
+	if got := r.mock.putBodies[len(r.mock.putBodies)-1]["acr"]; got != "CR!CACHEDACR000000000000000001" {
+		t.Fatalf("put acr %v", got)
+	}
+	if r.mock.metadataHits != 0 {
+		t.Fatalf("cached ACR requested metadata %d times", r.mock.metadataHits)
+	}
+}
+
+func TestRejectedSidecarACRFallsBackToMetadata(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	r.placeSidecar("B00TEST001", "B00TEST001", "CR!SIDECARACR00000000000000001")
+	r.mock.rejectACR = "CR!SIDECARACR00000000000000001"
+	now := time.Now().UnixMilli()
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-reject',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now), db.FromMillis(now+30_000))
+	testassert.NoError(t, err)
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: now, Status: "Exists", ACR: "CR!METADATAACR000000000000001"}
+	sync := r.do(http.MethodPost, "/api/me/audible/sync", "")
+	if sync.Code != 200 {
+		t.Fatalf("sync %d %s", sync.Code, sync.Body.String())
+	}
+	if r.mock.metadataHits < 1 {
+		t.Fatal("rejected sidecar ACR did not request metadata")
+	}
+	if r.mock.putHits < 1 {
+		t.Fatal("fallback metadata ACR was not pushed")
+	}
+	if got := r.mock.putBodies[len(r.mock.putBodies)-1]["acr"]; got != "CR!METADATAACR000000000000001" {
+		t.Fatalf("put acr %v", got)
+	}
+	acr, err := r.h.store.cachedACR(context.Background(), r.account().ID, "B00TEST001")
+	testassert.NoError(t, err)
+	if acr != "CR!METADATAACR000000000000001" {
+		t.Fatalf("cache was not replaced: %q", acr)
+	}
+}
+
+func TestSidecarDoesNotProveAccountOwnership(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	r.do(http.MethodPost, "/api/me/audible/connect", `{"marketplace":"uk"}`)
+	done := r.do(http.MethodPost, "/api/me/audible/complete", `{"redirectUrl":"https://www.amazon.co.uk/ap/maplanding?openid.oa2.authorization_code=AUTH2"}`)
+	if done.Code != 200 {
+		t.Fatalf("second complete %d %s", done.Code, done.Body.String())
+	}
+	r.wait()
+	accs, err := r.h.store.listAccounts(context.Background(), rootID)
+	testassert.NoError(t, err)
+	if len(accs) != 2 {
+		t.Fatalf("accounts %d", len(accs))
+	}
+	r.placeSidecar("B00TEST001", "B00TEST001", "CR!SIDECARACR00000000000000001")
+	now := time.Now().UnixMilli()
+	r.mock.mu.Lock()
+	r.mock.byToken[accs[0].Credentials.ADPToken] = map[string]Position{
+		"B00TEST001": {ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: now, Status: "Exists"},
+	}
+	r.mock.byToken[accs[1].Credentials.ADPToken] = map[string]Position{}
+	r.mock.mu.Unlock()
+	_, err = r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-own',?,'book',100,55,0,'{"libraryItemId":"`+novelItem+`","progress":0.55}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(now), db.FromMillis(now+30_000))
+	testassert.NoError(t, err)
+	sync := r.do(http.MethodPost, "/api/me/audible/sync", "")
+	if sync.Code != 200 {
+		t.Fatalf("sync %d %s", sync.Code, sync.Body.String())
+	}
+	if r.mock.putHits != 1 {
+		t.Fatalf("sidecar ownership pushed to %d accounts", r.mock.putHits)
+	}
+	if got := r.mock.putBodies[0]["acr"]; got != "CR!SIDECARACR00000000000000001" {
+		t.Fatalf("put acr %v", got)
+	}
+	if r.mock.metadataHits != 0 {
+		t.Fatalf("owning sidecar push requested metadata %d times", r.mock.metadataHits)
+	}
 }

@@ -30,6 +30,7 @@ type libraryBook struct {
 	Path      *string           `db:"path"`
 	RelPath   *string           `db:"relPath"`
 	ASIN      *string           `db:"asin"`
+	Title     *string           `db:"title"`
 	Duration  *float64          `db:"duration"`
 	Explicit  db.Bool           `db:"explicit"`
 	Tags      db.JSON[[]string] `db:"tags"`
@@ -99,7 +100,7 @@ func resolveConflict(localMs, audibleMs, localPosMs, audiblePosMs int64, hasLoca
 func (h *Handler) accessibleBooks(ctx context.Context, user *auth.Principal) ([]libraryBook, error) {
 	var rows []libraryBook
 	err := h.db.Select(ctx, &rows, `SELECT li.id AS itemId, li.mediaId, li.libraryId, li.path, li.relPath,
-       b.asin, b.duration, b.explicit, b.tags
+       b.asin, b.title, b.duration, b.explicit, b.tags
 FROM libraryItems li
 JOIN books b ON b.id = li.mediaId
 WHERE li.mediaType = 'book' AND IFNULL(li.isMissing, 0) = 0`)
@@ -156,6 +157,7 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal, accountID 
 		}
 	}
 	owners := map[string][]ownedPos{}
+	queried := map[string]bool{}
 	for i := range accounts {
 		acc := accounts[i]
 		if !acc.Enabled {
@@ -174,9 +176,10 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal, accountID 
 			_ = h.store.saveAccount(ctx, acc)
 			continue
 		}
+		queried[acc.ID] = true
 		for _, asin := range asins {
 			pos, ok := positions[asin]
-			if !ok || (!strings.EqualFold(pos.Status, "Exists") && pos.Status != "") {
+			if !ok || !ownsPosition(pos) {
 				continue
 			}
 			if pos.ACR != "" {
@@ -227,28 +230,14 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal, accountID 
 					continue
 				}
 				pushed := false
-				for _, own := range owners[asin] {
-					acr := own.pos.ACR
-					if acr == "" {
-						acr, _ = h.store.cachedACR(ctx, own.acc.ID, asin)
+				targets := owners[asin]
+				if len(targets) == 0 {
+					targets = h.unownedPushTargets(accounts, queried)
+				}
+				for _, own := range targets {
+					if _, ok := h.pushAccount(ctx, user, book, own.acc, asin, localPosMs); ok {
+						pushed = true
 					}
-					if acr == "" {
-						continue
-					}
-					market, err := lookupMarketplace(own.acc.Marketplace)
-					if err != nil {
-						result.Failed++
-						continue
-					}
-					cred, err := h.client.putPosition(ctx, market, own.acc.Credentials, asin, acr, localPosMs)
-					own.acc.Credentials = cred
-					_ = h.store.saveAccount(ctx, own.acc)
-					if err != nil {
-						slog.Error("audible push failed", "user", user.ID, "asin", asin, "error", err)
-						result.Failed++
-						continue
-					}
-					pushed = true
 				}
 				if pushed {
 					result.Pushed++
@@ -276,6 +265,105 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal, accountID 
 type ownedPos struct {
 	acc Account
 	pos Position
+}
+
+func ownsPosition(pos Position) bool {
+	return strings.EqualFold(pos.Status, "Exists") || pos.Status == ""
+}
+
+func (h *Handler) unownedPushTargets(accounts []Account, queried map[string]bool) []ownedPos {
+	var out []ownedPos
+	for _, acc := range accounts {
+		if acc.Enabled && queried[acc.ID] {
+			out = append(out, ownedPos{acc: acc})
+		}
+	}
+	return out
+}
+
+type acrSource int
+
+const (
+	acrFromNone acrSource = iota
+	acrFromCache
+	acrFromSidecar
+	acrFromMetadata
+)
+
+// acrForPush returns a cached ACR, then a matching Libation sidecar ACR, then
+// Audible content metadata. Callers must only invoke this when a push is needed.
+func (h *Handler) acrForPush(ctx context.Context, acc Account, book libraryBook, asin string) (string, Account, acrSource) {
+	if acr, err := h.store.cachedACR(ctx, acc.ID, asin); err == nil && acr != "" {
+		return acr, acc, acrFromCache
+	}
+	if acr := sidecarACR(book, asin); acr != "" {
+		_ = h.store.putACR(ctx, acc.ID, asin, acr)
+		return acr, acc, acrFromSidecar
+	}
+	acr, acc := h.metadataACR(ctx, acc, asin)
+	if acr == "" {
+		return "", acc, acrFromNone
+	}
+	return acr, acc, acrFromMetadata
+}
+
+func (h *Handler) metadataACR(ctx context.Context, acc Account, asin string) (string, Account) {
+	market, err := lookupMarketplace(acc.Marketplace)
+	if err != nil {
+		return "", acc
+	}
+	acr, cred, err := h.client.contentACR(ctx, market, acc.Credentials, asin)
+	acc.Credentials = cred
+	_ = h.store.saveAccount(ctx, acc)
+	if err != nil {
+		slog.Info("audible acr lookup skipped", "account", acc.ID, "asin", asin, "error", err)
+		return "", acc
+	}
+	if acr != "" {
+		_ = h.store.putACR(ctx, acc.ID, asin, acr)
+	}
+	return acr, acc
+}
+
+func (h *Handler) pushAccount(ctx context.Context, user *auth.Principal, book libraryBook, acc Account, asin string, posMs int64) (Account, bool) {
+	acr, acc, source := h.acrForPush(ctx, acc, book, asin)
+	if acr == "" {
+		slog.Info("audible push skipped", "user", user.ID, "account", acc.ID, "asin", asin, "reason", "no ACR")
+		return acc, false
+	}
+	acc, err := h.putAccountPosition(ctx, acc, asin, acr, posMs)
+	if err != nil && usedSidecarACR(book, asin, acr, source) {
+		fallback, next := h.metadataACR(ctx, acc, asin)
+		if fallback != "" && fallback != acr {
+			acc = next
+			acc, err = h.putAccountPosition(ctx, acc, asin, fallback, posMs)
+		} else if fallback != "" {
+			acc = next
+		}
+	}
+	if err != nil {
+		slog.Error("audible push failed", "user", user.ID, "asin", asin, "error", err)
+		return acc, false
+	}
+	return acc, true
+}
+
+func usedSidecarACR(book libraryBook, asin, acr string, source acrSource) bool {
+	if source == acrFromSidecar {
+		return true
+	}
+	return source == acrFromCache && sidecarACR(book, asin) == acr
+}
+
+func (h *Handler) putAccountPosition(ctx context.Context, acc Account, asin, acr string, posMs int64) (Account, error) {
+	market, err := lookupMarketplace(acc.Marketplace)
+	if err != nil {
+		return acc, err
+	}
+	cred, err := h.client.putPosition(ctx, market, acc.Credentials, asin, acr, posMs)
+	acc.Credentials = cred
+	_ = h.store.saveAccount(ctx, acc)
+	return acc, err
 }
 
 func newestOwned(items []ownedPos) (ownedPos, bool) {

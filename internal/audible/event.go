@@ -16,6 +16,7 @@ import (
 const (
 	pullCooldown       = 45 * time.Second
 	pushEvery          = 3 * time.Minute
+	unownedTTL         = 10 * time.Minute
 	defaultPullTimeout = 3
 	minPullTimeout     = 1
 	maxPullTimeout     = 30
@@ -23,6 +24,10 @@ const (
 
 type itemKey struct {
 	userID, itemID string
+}
+
+type ownKey struct {
+	accountID, asin string
 }
 
 type itemState struct {
@@ -208,7 +213,7 @@ func (h *Handler) pullOwners(ctx context.Context, userID, asin string) ([]ownedP
 			continue
 		}
 		pos, ok := positions[asin]
-		if !ok || !ownsPosition(pos) {
+		if !ok || !heardPosition(pos) {
 			continue
 		}
 		if pos.ACR != "" {
@@ -293,7 +298,7 @@ func (h *Handler) pushTargets(ctx context.Context, userID, asin string) ([]owned
 	}
 	var owned []ownedPos
 	for _, acc := range accounts {
-		if !acc.Enabled {
+		if !acc.Enabled || h.knownUnowned(acc.ID, asin) {
 			continue
 		}
 		market, err := lookupMarketplace(acc.Marketplace)
@@ -308,15 +313,50 @@ func (h *Handler) pushTargets(ctx context.Context, userID, asin string) ([]owned
 			continue
 		}
 		pos, ok := positions[asin]
-		if ok && ownsPosition(pos) {
+		if ok && heardPosition(pos) {
 			if pos.ACR != "" {
 				_ = h.store.putACR(ctx, acc.ID, asin, pos.ACR)
 			}
 			owned = append(owned, ownedPos{acc: acc, pos: pos})
 			continue
 		}
+		owns, cred, libErr := h.client.libraryOwns(ctx, market, acc.Credentials, asin)
+		acc.Credentials = cred
+		_ = h.store.saveAccount(ctx, acc)
+		if libErr != nil {
+			slog.Info("audible item ownership skipped", "account", acc.ID, "asin", asin, "error", libErr)
+			continue
+		}
+		if !owns {
+			h.rememberUnowned(acc.ID, asin)
+			continue
+		}
+		owned = append(owned, ownedPos{acc: acc, pos: pos})
 	}
 	return owned, nil
+}
+
+func (h *Handler) knownUnowned(accountID, asin string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	until, ok := h.unowned[ownKey{accountID, asin}]
+	if !ok {
+		return false
+	}
+	if h.clock().After(until) {
+		delete(h.unowned, ownKey{accountID, asin})
+		return false
+	}
+	return true
+}
+
+func (h *Handler) rememberUnowned(accountID, asin string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.unowned == nil {
+		h.unowned = map[ownKey]time.Time{}
+	}
+	h.unowned[ownKey{accountID, asin}] = h.clock().Add(unownedTTL)
 }
 
 func (h *Handler) allowPush(userID, itemID string, posMs int64, flush bool) bool {

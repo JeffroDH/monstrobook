@@ -40,6 +40,7 @@ type Handler struct {
 	mu      sync.Mutex
 	syncing map[string]bool
 	items   map[itemKey]itemState
+	unowned map[ownKey]time.Time
 	userMu  map[string]*sync.Mutex
 	ctx     context.Context
 	stop    context.CancelFunc
@@ -79,7 +80,7 @@ func New(d *db.DB, authn *auth.Service, progress *playback.Progress, emit events
 		db: d, auth: authn, progress: progress, emit: emit, store: st,
 		client:   &apiClient{http: client, endpoints: opt.Endpoints, now: opt.Now},
 		basePath: opt.BasePath, syncing: map[string]bool{}, items: map[itemKey]itemState{},
-		userMu: map[string]*sync.Mutex{}, ctx: ctx, stop: stop,
+		unowned: map[ownKey]time.Time{}, userMu: map[string]*sync.Mutex{}, ctx: ctx, stop: stop,
 	}
 	h.wg.Add(1)
 	go h.schedule()

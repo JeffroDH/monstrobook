@@ -256,6 +256,61 @@ func overflowStatus(err error) bool {
 	return ok && (status == http.StatusBadRequest || status == http.StatusRequestURITooLong)
 }
 
+const libraryPageSize = 50
+
+type libraryListResponse struct {
+	Items []struct {
+		ASIN string `json:"asin"`
+	} `json:"items"`
+	TotalResults int `json:"total_results"`
+}
+
+type libraryItemResponse struct {
+	Item struct {
+		ASIN string `json:"asin"`
+	} `json:"item"`
+}
+
+// libraryASINs pages GET /1.0/library from page 1. Audible rejects page=0.
+func (c *apiClient) libraryASINs(ctx context.Context, m Marketplace, cred credentials) (map[string]bool, credentials, error) {
+	owned := map[string]bool{}
+	for page := 1; ; page++ {
+		path := "/1.0/library?" + url.Values{
+			"num_results":     {strconv.Itoa(libraryPageSize)},
+			"page":            {strconv.Itoa(page)},
+			"response_groups": {"product_attrs"},
+		}.Encode()
+		var resp libraryListResponse
+		var err error
+		cred, err = c.signedJSON(ctx, m, cred, http.MethodGet, path, nil, &resp)
+		if err != nil {
+			return owned, cred, err
+		}
+		for _, item := range resp.Items {
+			asin := strings.ToUpper(strings.TrimSpace(item.ASIN))
+			if asin != "" {
+				owned[asin] = true
+			}
+		}
+		if len(resp.Items) == 0 || (resp.TotalResults > 0 && len(owned) >= resp.TotalResults) || len(resp.Items) < libraryPageSize {
+			return owned, cred, nil
+		}
+	}
+}
+
+func (c *apiClient) libraryOwns(ctx context.Context, m Marketplace, cred credentials, asin string) (bool, credentials, error) {
+	path := "/1.0/library/" + url.PathEscape(asin) + "?" + url.Values{"response_groups": {"product_attrs"}}.Encode()
+	var resp libraryItemResponse
+	cred, err := c.signedJSON(ctx, m, cred, http.MethodGet, path, nil, &resp)
+	if err != nil {
+		if status, ok := statusCode(err); ok && status == http.StatusNotFound {
+			return false, cred, nil
+		}
+		return false, cred, err
+	}
+	return strings.EqualFold(strings.TrimSpace(resp.Item.ASIN), asin), cred, nil
+}
+
 func (c *apiClient) putPosition(ctx context.Context, m Marketplace, cred credentials, asin, acr string, positionMs int64) (credentials, error) {
 	body := map[string]any{"asin": asin, "position_ms": positionMs, "acr": acr}
 	return c.signedJSON(ctx, m, cred, http.MethodPut, "/1.0/lastpositions/"+url.PathEscape(asin), body, nil)

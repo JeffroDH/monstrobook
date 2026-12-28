@@ -157,6 +157,8 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal, accountID 
 		}
 	}
 	owners := map[string][]ownedPos{}
+	libraryOwned := map[string]map[string]bool{}
+	libraryFailed := map[string]bool{}
 	for i := range accounts {
 		acc := accounts[i]
 		if !acc.Enabled {
@@ -177,13 +179,21 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal, accountID 
 		}
 		for _, asin := range asins {
 			pos, ok := positions[asin]
-			if !ok || !ownsPosition(pos) {
+			if !ok || !heardPosition(pos) {
 				continue
 			}
 			if pos.ACR != "" {
 				_ = h.store.putACR(ctx, acc.ID, asin, pos.ACR)
 			}
 			owners[asin] = append(owners[asin], ownedPos{acc: acc, pos: pos})
+		}
+		ownedASINs, cred, libErr := h.client.libraryASINs(ctx, market, acc.Credentials)
+		acc.Credentials = cred
+		if libErr != nil {
+			libraryFailed[acc.ID] = true
+			slog.Info("audible library ownership skipped", "account", acc.ID, "error", libErr)
+		} else {
+			libraryOwned[acc.ID] = ownedASINs
 		}
 		acc.LastSyncAt = result.At
 		_ = h.store.saveAccount(ctx, acc)
@@ -228,7 +238,7 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal, accountID 
 					continue
 				}
 				pushed := false
-				for _, own := range owners[asin] {
+				for _, own := range h.fullSyncPushTargets(ctx, accounts, owners[asin], libraryOwned, libraryFailed, asin) {
 					if _, ok := h.pushAccount(ctx, user, book, own.acc, asin, localPosMs); ok {
 						pushed = true
 					}
@@ -261,11 +271,49 @@ type ownedPos struct {
 	pos Position
 }
 
-func ownsPosition(pos Position) bool {
+func heardPosition(pos Position) bool {
 	if strings.EqualFold(pos.Status, "DoesNotExist") {
 		return false
 	}
 	return strings.EqualFold(pos.Status, "Exists") || pos.Status == ""
+}
+
+func (h *Handler) fullSyncPushTargets(ctx context.Context, accounts []Account, heard []ownedPos, libraryOwned map[string]map[string]bool, libraryFailed map[string]bool, asin string) []ownedPos {
+	seen := map[string]bool{}
+	out := append([]ownedPos{}, heard...)
+	for _, own := range heard {
+		seen[own.acc.ID] = true
+	}
+	for i := range accounts {
+		acc := accounts[i]
+		if !acc.Enabled || seen[acc.ID] {
+			continue
+		}
+		if acr, err := h.store.cachedACR(ctx, acc.ID, asin); err == nil && acr != "" {
+			out = append(out, ownedPos{acc: acc})
+			continue
+		}
+		if libraryOwned[acc.ID][asin] {
+			out = append(out, ownedPos{acc: acc})
+			continue
+		}
+		if !libraryFailed[acc.ID] {
+			continue
+		}
+		market, err := lookupMarketplace(acc.Marketplace)
+		if err != nil {
+			continue
+		}
+		owns, cred, libErr := h.client.libraryOwns(ctx, market, acc.Credentials, asin)
+		acc.Credentials = cred
+		accounts[i] = acc
+		_ = h.store.saveAccount(ctx, acc)
+		if libErr != nil || !owns {
+			continue
+		}
+		out = append(out, ownedPos{acc: acc})
+	}
+	return out
 }
 
 type acrSource int
